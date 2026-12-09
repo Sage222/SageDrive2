@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import io
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -19,6 +20,7 @@ import tarfile
 import threading
 import time
 import urllib.request
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -691,7 +693,7 @@ class _TorrentSequentialReader:
             _punch_hole_fd(self._fd, self._punched_up_to, safe_boundary - self._punched_up_to)
             self._punched_up_to = safe_boundary
 
-        self._streamer.on_bytes_streamed(self._file_idx, self._pos, len(chunk))
+        self._streamer.on_bytes_streamed(self._file_idx, self._pos, len(chunk), force_stats=False)
         return chunk
 
     def close(self):
@@ -712,8 +714,8 @@ class _TorrentSequentialReader:
 class _ActiveJobStreamer:
     """
     Manages the bounded sliding piece window (up to 512 MiB) for a single active
-    libtorrent handle, with a background look-ahead prefetcher thread that keeps
-    the piece pipeline saturated while destination writes are in flight.
+    libtorrent handle, using balanced parallel prioritization across the full window
+    with incremental edge updates so peers saturate bandwidth without sawtooth stalls.
     """
 
     def __init__(self, manager, job_id: str, handle, tinfo, save_dir: Path, window_bytes: int):
@@ -726,22 +728,22 @@ class _ActiveJobStreamer:
         self.num_pieces = max(1, int(tinfo.num_pieces()))
         self._win_lock = threading.RLock()
         self.window_bytes = max(8 * 1024 * 1024, int(window_bytes))
-        self.window_pieces = max(8, min(512, int(self.window_bytes // self.piece_length) + 4))
+        self.window_pieces = self._compute_window_pieces(self.window_bytes)
         self._active_window_start = -1
         self._active_window_end = -1
-        self._active_missing_count = -1
+        self._piece_prios = None
+        self._stalled_deadline_piece = -1
         self._cursor_piece = 0
         self._file_last_piece = max(0, self.num_pieces - 1)
         self._last_stat_ts = 0.0
         self._last_reannounce_ts = time.time()
-        self._up_bytes_window = 0
-        self._up_rate_ts = time.time()
+        self._up_samples = deque()  # (timestamp, bytes_delta) over 6s rolling window
+        self._last_up_event_ts = 0.0
         self._up_rate = 0
         self._stop_event = threading.Event()
         try:
-            # We manage explicit sliding-window piece priorities & graduated deadlines
-            # rather than global sequential mode so multi-file selection and look-ahead
-            # pipelining across dozens of peers run at maximum throughput.
+            # Explicit balanced sliding window across [cursor .. cursor + window_pieces - 1]
+            # lets all peers pipeline pieces in parallel without strict sequential head-of-line stalls.
             self.handle.set_sequential_download(False)
         except Exception:
             pass
@@ -752,23 +754,27 @@ class _ActiveJobStreamer:
         )
         self._prefetch_thread.start()
 
+    def _compute_window_pieces(self, window_bytes: int) -> int:
+        # Support up to 4096 pieces so a 512 MiB setting truly stays 512 MiB even on 128–256 KiB pieces
+        needed = int(math.ceil(max(8 * 1024 * 1024, int(window_bytes)) / float(self.piece_length)))
+        return max(8, min(4096, self.num_pieces, needed))
+
     def request_stop(self):
         self._stop_event.set()
 
     def update_window_bytes(self, new_window_bytes: int):
         with self._win_lock:
             self.window_bytes = max(8 * 1024 * 1024, int(new_window_bytes))
-            self.window_pieces = max(8, min(512, int(self.window_bytes // self.piece_length) + 4))
+            self.window_pieces = self._compute_window_pieces(self.window_bytes)
             if self._active_window_start >= 0:
                 self.set_window(self._cursor_piece, self._file_last_piece, force=True)
 
     def _prefetch_loop(self):
         """
-        Continuously slides the piece window forward as in-flight pieces complete,
-        even while the upload thread is blocked sending a multi-megabyte chunk to
-        SMB NAS, Google Drive, or FileJump.
+        Periodically slides the piece window edges and refreshes live stats while
+        cloud/NAS destination writes are in flight, without disturbing active peer pipelines.
         """
-        while not self._stop_event.wait(timeout=0.25):
+        while not self._stop_event.wait(timeout=0.5):
             try:
                 if self._stop_event.is_set():
                     break
@@ -801,8 +807,15 @@ class _ActiveJobStreamer:
 
     def set_window(self, start_piece: int, file_last_piece: int, force: bool = False):
         """
-        Keep a strictly bounded sliding window of up to `window_pieces` un-downloaded
-        pieces active across peers while NEVER passing an all-zero priority list.
+        Balanced parallel fill across the full sliding window [start_piece .. end_piece]:
+        - Uniform priority 4 across the entire bounded window so every peer downloads
+          distinct pieces in parallel at full rarest-first speed (no head-of-line throttling).
+        - Gentle priority 6 ONLY on the single next-needed missing piece at the cursor
+          so sequential cloud uploads stay fed without starving look-ahead peers.
+        - Incremental `piece_priority(p, prio)` updates for edge shifts so libtorrent's
+          piece picker and in-flight requests are NEVER reset mid-download.
+        - Zero aggressive 150 ms deadline spam (a single 2.5 s fallback deadline is only
+          applied inside `wait_for_range` if the uploader actually stalls >2 s on one piece).
         """
         with self._win_lock:
             start_piece = max(0, min(start_piece, self.num_pieces - 1))
@@ -810,62 +823,61 @@ class _ActiveJobStreamer:
             self._cursor_piece = start_piece
             self._file_last_piece = file_last_piece
 
-            # Advance past already-verified contiguous pieces at the front of the window
-            # so completed pieces inside the buffer don't consume active look-ahead slots
             end_piece = min(file_last_piece, start_piece + self.window_pieces - 1)
-            missing_pieces = []
-            p_scan = start_piece
-            max_scan = min(file_last_piece, start_piece + self.window_pieces * 2 - 1)
-            while p_scan <= max_scan and len(missing_pieces) < self.window_pieces:
-                if not self.handle.have_piece(p_scan):
-                    missing_pieces.append(p_scan)
-                end_piece = max(end_piece, p_scan)
-                p_scan += 1
 
-            missing_in_win = len(missing_pieces)
-            if (
-                not force
-                and start_piece == self._active_window_start
-                and end_piece == self._active_window_end
-                and missing_in_win == self._active_missing_count
-            ):
+            # Locate the single closest missing piece right at the upload cursor (if within first 2 slots)
+            head_missing = -1
+            any_missing = False
+            for p in range(start_piece, end_piece + 1):
+                if not self.handle.have_piece(p):
+                    any_missing = True
+                    if head_missing < 0 and (p - start_piece) <= 1:
+                        head_missing = p
+                    break
+
+            desired = [0] * self.num_pieces
+            for p in range(start_piece, end_piece + 1):
+                desired[p] = 4
+            if head_missing >= 0:
+                desired[head_missing] = 6
+
+            # If every piece in this window is already verified, keep the next piece at priority 1
+            # so libtorrent stays in downloading state and keeps seeders connected
+            if not any_missing and end_piece + 1 < self.num_pieces:
+                desired[end_piece + 1] = 1
+
+            prev = self._piece_prios
+            if force or prev is None or len(prev) != self.num_pieces:
+                self.handle.prioritize_pieces(desired)
+                self._piece_prios = desired
+                self._active_window_start = start_piece
+                self._active_window_end = end_piece
                 return
 
-            priorities = [0] * self.num_pieces
-            for p in range(start_piece, end_piece + 1):
-                dist = p - start_piece
-                if dist <= 1:
-                    priorities[p] = 7
-                elif dist <= 7:
-                    priorities[p] = 6
-                elif dist <= 23:
-                    priorities[p] = 5
-                else:
-                    priorities[p] = 4
+            diffs = [p for p in range(self.num_pieces) if desired[p] != prev[p]]
+            if not diffs:
+                self._active_window_start = start_piece
+                self._active_window_end = end_piece
+                return
 
-            # If every piece in the current file's window is already downloaded, keep the next piece
-            # at low priority (1) so libtorrent stays in downloading state and keeps seeders connected
-            if missing_in_win == 0 and end_piece + 1 < self.num_pieces:
-                priorities[end_piece + 1] = 1
+            if len(diffs) <= 64 and hasattr(self.handle, "piece_priority"):
+                for p in diffs:
+                    try:
+                        self.handle.piece_priority(p, desired[p])
+                    except Exception:
+                        pass
+            else:
+                self.handle.prioritize_pieces(desired)
 
-            self.handle.prioritize_pieces(priorities)
-            # Set graduated piece deadlines across the front 32 missing pieces so libtorrent
-            # pipelines block requests across multiple fast seeders in parallel
-            for idx, p in enumerate(missing_pieces[:32]):
-                try:
-                    self.handle.set_piece_deadline(p, 150 + idx * 120)
-                except Exception:
-                    pass
-
+            self._piece_prios = desired
             self._active_window_start = start_piece
             self._active_window_end = end_piece
-            self._active_missing_count = missing_in_win
 
     def peek_contiguous_ready_bytes(self, abs_start: int, max_want: int, file_idx: int) -> int:
         """
         Return how many contiguous verified bytes starting at `abs_start` are already
-        available in the sliding window (up to `max_want`), allowing fast persistent
-        SMB writes to batch up to 4 MiB whenever the buffer is ahead.
+        available in the sliding window (up to `max_want`), allowing Google Drive and
+        SMB uploads to burst larger chunks whenever the buffer is ahead.
         """
         piece_idx = abs_start // self.piece_length
         if not self.handle.have_piece(piece_idx):
@@ -878,13 +890,76 @@ class _ActiveJobStreamer:
             cur_p += 1
         return ready
 
-    def _estimate_window_usage(self, cursor_piece: int, file_last_piece: int) -> int:
-        end_p = min(file_last_piece, self.num_pieces - 1, max(cursor_piece + self.window_pieces - 1, self._active_window_end))
-        buffered = 0
+    def _estimate_window_usage(self, cursor_piece: int, file_last_piece: int):
+        """
+        Compute live buffer usage inside [cursor_piece .. active_window_end]:
+        - buffered_ahead_bytes: verified completed pieces waiting to be uploaded
+        - in_flight_bytes: partially downloaded block bytes currently arriving from peers
+        - total_used: buffered_ahead_bytes + in_flight_bytes (clamped to window_bytes)
+        """
+        end_p = min(
+            file_last_piece,
+            self.num_pieces - 1,
+            max(cursor_piece + self.window_pieces - 1, self._active_window_end),
+        )
+        buffered_ahead = 0
+        have_set = set()
         for p in range(cursor_piece, end_p + 1):
             if self.handle.have_piece(p):
-                buffered += self.piece_length
-        return min(buffered, self.window_bytes)
+                buffered_ahead += self.piece_length
+                have_set.add(p)
+
+        in_flight = 0
+        try:
+            dl_queue = self.handle.get_download_queue() or []
+            for item in dl_queue:
+                if not isinstance(item, dict):
+                    continue
+                pidx = int(item.get("piece_index", -1))
+                if pidx < cursor_piece or pidx > end_p or pidx in have_set:
+                    continue
+                blocks = item.get("blocks")
+                if isinstance(blocks, list) and blocks:
+                    p_bytes = 0
+                    for blk in blocks:
+                        if not isinstance(blk, dict):
+                            continue
+                        bsz = int(blk.get("block_size") or 16384)
+                        bp = int(blk.get("bytes_progress") or 0)
+                        bstate = int(blk.get("state") or 0)
+                        # state 2=writing, 3=finished; state 1=requested (may carry partial progress)
+                        if bstate >= 2:
+                            p_bytes += bsz
+                        elif bp > 0:
+                            p_bytes += min(bp, bsz)
+                    in_flight += min(self.piece_length, p_bytes)
+                else:
+                    fin_blocks = int(item.get("finished") or 0) + int(item.get("writing") or 0)
+                    if fin_blocks > 0:
+                        in_flight += min(self.piece_length, fin_blocks * 16384)
+        except Exception:
+            pass
+
+        buffered_ahead = min(buffered_ahead, self.window_bytes)
+        total_used = min(self.window_bytes, buffered_ahead + in_flight)
+        in_flight = max(0, total_used - buffered_ahead)
+        return total_used, buffered_ahead, in_flight
+
+    def _compute_smoothed_upload_rate(self, now: float) -> int:
+        # Keep a 6-second rolling window so 8–16 MiB Google Drive chunks produce a steady Write -> speed
+        cutoff = now - 6.0
+        while self._up_samples and self._up_samples[0][0] < cutoff:
+            self._up_samples.popleft()
+        if not self._up_samples:
+            # Decay cleanly to 0 if no bytes were pushed for > 10s
+            if self._last_up_event_ts <= 0 or (now - self._last_up_event_ts) > 10.0:
+                self._up_rate = 0
+            return self._up_rate
+        total_b = sum(b for _, b in self._up_samples)
+        span = max(1.5, min(6.0, now - self._up_samples[0][0]))
+        inst_rate = int(total_b / span)
+        self._up_rate = inst_rate if self._up_rate <= 0 else int(0.65 * inst_rate + 0.35 * self._up_rate)
+        return self._up_rate
 
     def refresh_stats(self, cursor_piece: int = 0, file_last_piece: int = 0, force: bool = False):
         now = time.time()
@@ -893,8 +968,8 @@ class _ActiveJobStreamer:
         self._last_stat_ts = now
         try:
             st = self.handle.status()
-            dl_rate = int(getattr(st, "download_rate", 0) or 0)
-            peer_ul_rate = int(getattr(st, "upload_rate", 0) or 0)
+            dl_rate = int(getattr(st, "download_payload_rate", 0) or getattr(st, "download_rate", 0) or 0)
+            peer_ul_rate = int(getattr(st, "upload_payload_rate", 0) or getattr(st, "upload_rate", 0) or 0)
             peers = int(getattr(st, "num_peers", 0) or 0)
             seeds = int(getattr(st, "num_seeds", 0) or 0)
             # If stuck with 0 peers for 15s, trigger tracker/DHT reannounce
@@ -908,21 +983,18 @@ class _ActiveJobStreamer:
         except Exception:
             dl_rate, peer_ul_rate, peers, seeds = 0, 0, 0, 0
 
-        dt = max(0.25, now - self._up_rate_ts)
-        if dt >= 1.0:
-            self._up_rate = int(self._up_bytes_window / dt)
-            self._up_bytes_window = 0
-            self._up_rate_ts = now
-
-        win_used = self._estimate_window_usage(cursor_piece, file_last_piece)
+        up_rate = self._compute_smoothed_upload_rate(now)
+        win_used, buf_ahead, in_flight = self._estimate_window_usage(cursor_piece, file_last_piece)
         self.manager._update_live_stats(
             self.job_id,
             download_rate=dl_rate,
             peer_upload_rate=peer_ul_rate,
-            upload_rate=self._up_rate,
+            upload_rate=up_rate,
             peers=peers,
             seeds=seeds,
             window_bytes=win_used,
+            buffered_ahead_bytes=buf_ahead,
+            in_flight_bytes=in_flight,
             window_cap_bytes=self.window_bytes,
         )
 
@@ -977,12 +1049,30 @@ class _ActiveJobStreamer:
         file_end_abs = finfo.file_offset(file_idx) + finfo.file_size(file_idx)
         file_last_piece = max(piece_idx, (max(0, file_end_abs - 1)) // self.piece_length)
 
-        self.set_window(piece_idx, file_last_piece)
+        if piece_idx != self._active_window_start or file_last_piece != self._file_last_piece:
+            self.set_window(piece_idx, file_last_piece, force=False)
+
+        wait_start = None
         while not self.handle.have_piece(piece_idx):
             self._check_abort()
-            self.refresh_stats(piece_idx, file_last_piece)
+            now = time.time()
+            if wait_start is None:
+                wait_start = now
+            # Stall-only rescue: if a single slow peer holds the head cursor piece for >2s,
+            # apply ONE conservative 2.5s deadline to just that piece without thrashing other peers
+            if (now - wait_start) >= 2.0 and self._stalled_deadline_piece != piece_idx:
+                self._stalled_deadline_piece = piece_idx
+                try:
+                    self.handle.piece_priority(piece_idx, 7)
+                    self.handle.set_piece_deadline(piece_idx, 2500)
+                except Exception:
+                    pass
+            self.refresh_stats(piece_idx, file_last_piece, force=False)
             time.sleep(0.08)
-        self.refresh_stats(piece_idx, file_last_piece)
+
+        if self._stalled_deadline_piece == piece_idx:
+            self._stalled_deadline_piece = -1
+        self.refresh_stats(piece_idx, file_last_piece, force=False)
         return readable_in_piece
 
     def wait_initial_buffer(self, file_idx: int, target_bytes: int = 4 * 1024 * 1024):
@@ -997,30 +1087,40 @@ class _ActiveJobStreamer:
         need_end_p = min(last_p, (f_off + min(f_sz, target_bytes) - 1) // self.piece_length)
         self.set_window(first_p, last_p, force=True)
         for p in range(first_p, need_end_p + 1):
+            wait_start = None
             while not self.handle.have_piece(p):
                 self._check_abort()
-                self.refresh_stats(first_p, last_p)
+                now = time.time()
+                if wait_start is None:
+                    wait_start = now
+                if (now - wait_start) >= 2.5 and self._stalled_deadline_piece != p:
+                    self._stalled_deadline_piece = p
+                    try:
+                        self.handle.piece_priority(p, 7)
+                        self.handle.set_piece_deadline(p, 2500)
+                    except Exception:
+                        pass
+                self.refresh_stats(first_p, last_p, force=False)
                 time.sleep(0.08)
+        self._stalled_deadline_piece = -1
         self.refresh_stats(first_p, last_p, force=True)
 
-    def on_bytes_streamed(self, file_idx: int, uploaded_bytes: int, delta: int):
-        self._up_bytes_window += max(0, int(delta))
+    def on_bytes_streamed(self, file_idx: int, uploaded_bytes: int, delta: int, force_stats: bool = True):
         now = time.time()
-        dt = max(0.15, now - self._up_rate_ts)
-        if dt >= 0.5:
-            self._up_rate = int(self._up_bytes_window / dt)
-            self._up_bytes_window = 0
-            self._up_rate_ts = now
-        elif self._up_rate == 0 and self._up_bytes_window > 0:
-            self._up_rate = int(self._up_bytes_window / dt)
+        d = max(0, int(delta))
+        if d > 0:
+            self._up_samples.append((now, d))
+            self._last_up_event_ts = now
+            self._compute_smoothed_upload_rate(now)
         self.manager._update_file_progress(self.job_id, file_idx, uploaded_bytes)
         try:
             finfo = self.tinfo.files()
             abs_pos = int(finfo.file_offset(file_idx)) + int(uploaded_bytes)
             cur_piece = max(0, min(self.num_pieces - 1, abs_pos // self.piece_length))
             _, last_piece = self.file_piece_bounds(file_idx)
-            self.set_window(cur_piece, last_piece, force=False)
-            self.refresh_stats(cur_piece, last_piece, force=True)
+            if cur_piece != self._active_window_start:
+                self.set_window(cur_piece, last_piece, force=False)
+            self.refresh_stats(cur_piece, last_piece, force=force_stats)
         except Exception:
             pass
 
@@ -2174,6 +2274,8 @@ class TorrentManager:
                             job["stats"]["peers"] = 0
                             job["stats"]["seeds"] = 0
                             job["stats"]["window_bytes"] = 0
+                            job["stats"]["buffered_ahead_bytes"] = 0
+                            job["stats"]["in_flight_bytes"] = 0
                             changed = True
                     self._jobs = raw
                     if changed:
@@ -2316,16 +2418,23 @@ class TorrentManager:
             "unchoke_slots_limit": int(s.get("max_uploads", 8)),
             "download_rate_limit": int(s.get("download_rate_limit_kbps") or 0) * 1024,
             "upload_rate_limit": int(s.get("upload_rate_limit_kbps") or 0) * 1024,
-            # High-throughput session pipeline tuning
+            # High-throughput TCP/WireGuard session pipeline tuning
             "aio_threads": 8,
             "checking_mem_usage": 1024,
-            "max_queued_disk_bytes": 64 * 1024 * 1024,
+            "max_queued_disk_bytes": 128 * 1024 * 1024,
             "send_buffer_watermark": 32 * 1024 * 1024,
             "send_buffer_low_watermark": 1024 * 1024,
             "send_buffer_watermark_factor": 150,
+            "recv_socket_buffer_size": 0,
             "request_queue_time": 3,
             "max_out_request_queue": 1500,
             "max_allowed_in_request_queue": 2000,
+            "whole_pieces_threshold": 20,
+            "piece_timeout": 15,
+            "request_timeout": 15,
+            "allow_multiple_connections_per_ip": True,
+            "enable_incoming_tcp": True,
+            "enable_outgoing_tcp": True,
             "active_downloads": max(8, max_active * 2),
             "active_seeds": max(4, max_active),
             "active_limit": max(32, max_active * 4),
@@ -2538,6 +2647,8 @@ class TorrentManager:
                 "peers": 0,
                 "seeds": 0,
                 "window_bytes": 0,
+                "buffered_ahead_bytes": 0,
+                "in_flight_bytes": 0,
                 "window_cap_bytes": win_cap,
                 "eta_seconds": 0,
             },
@@ -2574,6 +2685,8 @@ class TorrentManager:
             job["stats"]["download_rate"] = 0
             job["stats"]["upload_rate"] = 0
             job["stats"]["window_bytes"] = 0
+            job["stats"]["buffered_ahead_bytes"] = 0
+            job["stats"]["in_flight_bytes"] = 0
             job["updated_at"] = _now_iso()
             streamer = self._active_streamers.get(job_id)
             if streamer is not None:
@@ -2884,6 +2997,8 @@ class TorrentManager:
                     job["stats"]["upload_rate"] = 0
                     job["stats"]["peer_upload_rate"] = 0
                     job["stats"]["window_bytes"] = 0
+                    job["stats"]["buffered_ahead_bytes"] = 0
+                    job["stats"]["in_flight_bytes"] = 0
                     job["stats"]["eta_seconds"] = 0
                     self._recompute_job_totals(job)
                     self._save_jobs_unlocked()
@@ -2908,6 +3023,8 @@ class TorrentManager:
                     job["stats"]["download_rate"] = 0
                     job["stats"]["upload_rate"] = 0
                     job["stats"]["window_bytes"] = 0
+                    job["stats"]["buffered_ahead_bytes"] = 0
+                    job["stats"]["in_flight_bytes"] = 0
                     job["updated_at"] = _now_iso()
                     self._save_jobs_unlocked()
         except Exception as exc:
@@ -2924,6 +3041,8 @@ class TorrentManager:
                     job["stats"]["download_rate"] = 0
                     job["stats"]["upload_rate"] = 0
                     job["stats"]["window_bytes"] = 0
+                    job["stats"]["buffered_ahead_bytes"] = 0
+                    job["stats"]["in_flight_bytes"] = 0
                     job["updated_at"] = _now_iso()
                     self._save_jobs_unlocked()
                     self._log(
@@ -3060,14 +3179,22 @@ class TorrentManager:
             )
             return ""
 
-        chunk_unit = 8 * 1024 * 1024  # 8 MiB (multiple of 256 KiB required by Google Drive)
+        min_chunk_unit = 8 * 1024 * 1024   # 8 MiB minimum (multiple of 256 KiB required by Google Drive)
+        max_chunk_unit = 16 * 1024 * 1024  # 16 MiB burst when contiguous verified bytes are already buffered
         fd = None
         punched_up_to = offset
         try:
             while offset < file_size:
                 streamer._check_abort()
+                rem_bytes = file_size - offset
+                ready_now = streamer.peek_contiguous_ready_bytes(
+                    file_offset + offset, min(max_chunk_unit, rem_bytes), fidx
+                )
+                if ready_now >= max_chunk_unit and rem_bytes >= max_chunk_unit:
+                    target_chunk = max_chunk_unit
+                else:
+                    target_chunk = min(min_chunk_unit, rem_bytes)
                 buf = bytearray()
-                target_chunk = min(chunk_unit, file_size - offset)
                 cur_read_pos = offset
                 while len(buf) < target_chunk:
                     want = target_chunk - len(buf)
@@ -3079,7 +3206,7 @@ class TorrentManager:
                 offset = gdrive_manager.push_resumable_chunk(
                     resumable_uri, bytes(buf), offset, total_size=file_size
                 )
-                streamer.on_bytes_streamed(fidx, offset, len(buf))
+                streamer.on_bytes_streamed(fidx, offset, len(buf), force_stats=True)
 
                 # Safely punch holes strictly on completed prior pieces
                 if fd is not None:

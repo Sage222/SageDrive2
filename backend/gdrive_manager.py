@@ -14,6 +14,7 @@ CONFIG_FILE = DATA_DIR / "gdrive_client.json"
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 _creds_lock = threading.Lock()
+_upload_tls = threading.local()
 _meta_cache = {}
 _META_TTL = 120.0
 _META_MAX_ENTRIES = 4000
@@ -21,6 +22,14 @@ _PENDING_OAUTH = {}
 _OAUTH_TTL = 1800.0
 
 _RESERVED_SMB_NAMES = {"global", "homes", "printers", "print$", "ipc$"}
+
+
+def _get_upload_session():
+    sess = getattr(_upload_tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        _upload_tls.session = sess
+    return sess
 
 
 def _prune_caches(now=None):
@@ -784,7 +793,8 @@ def push_resumable_chunk(resumable_uri, chunk_bytes, offset, total_size=None):
         "Content-Length": str(chunk_len),
         "Content-Range": f"bytes {int(offset)}-{end_byte}/{total_str}",
     }
-    r = requests.put(resumable_uri, data=chunk_bytes, headers=headers, timeout=300)
+    sess = _get_upload_session()
+    r = sess.put(resumable_uri, data=chunk_bytes, headers=headers, timeout=300)
     if r.status_code not in (200, 201, 308):
         raise RuntimeError(f"Google Drive chunk upload failed ({r.status_code}): {r.text[:300]}")
     return int(offset) + chunk_len
@@ -796,7 +806,8 @@ def query_resumable_offset(resumable_uri, total_size=None):
         "Content-Length": "0",
         "Content-Range": f"bytes */{total_str}",
     }
-    r = requests.put(resumable_uri, headers=headers, timeout=20)
+    sess = _get_upload_session()
+    r = sess.put(resumable_uri, headers=headers, timeout=20)
     if r.status_code in (200, 201):
         return int(total_size or 0)
     if r.status_code == 308:

@@ -9709,6 +9709,8 @@ function renderTorrentsView(isSilentRefresh = false) {
   });
 
   const activeJobs = _torrentJobs.filter(j => ['streaming', 'fetching_metadata'].includes(j.status));
+  const activeBufferedAhead = activeJobs.reduce((acc, j) => acc + Number(j.stats?.buffered_ahead_bytes ?? j.stats?.window_bytes ?? 0), 0);
+  const activeInFlight = activeJobs.reduce((acc, j) => acc + Number(j.stats?.in_flight_bytes || 0), 0);
   const activeWindowBytes = activeJobs.reduce((acc, j) => acc + Number(j.stats?.window_bytes || 0), 0);
   const totalDownRate = activeJobs.reduce((acc, j) => acc + Number(j.stats?.download_rate || 0), 0);
   const totalPeerUpRate = activeJobs.reduce((acc, j) => acc + Number(j.stats?.peer_upload_rate || 0), 0);
@@ -9726,7 +9728,9 @@ function renderTorrentsView(isSilentRefresh = false) {
           const stats = job.stats || {};
           const total = Number(stats.total_bytes || 0);
           const uploaded = Number(stats.uploaded_bytes || 0);
-          const winBytes = Number(stats.window_bytes || 0);
+          const bufAhead = Number(stats.buffered_ahead_bytes ?? stats.window_bytes ?? 0);
+          const inFlight = Number(stats.in_flight_bytes || 0);
+          const winBytes = Number(stats.window_bytes || (bufAhead + inFlight));
           const winCap = Number(stats.window_cap_bytes || (windowCapMb * 1024 * 1024));
           const pct = job.status === 'completed' ? 100 : (total > 0 ? Math.min(100, Math.round((uploaded / total) * 1000) / 10) : 0);
           const bufPct = total > 0 ? Math.min(100, pct + Math.round((winBytes / total) * 1000) / 10) : 0;
@@ -9809,7 +9813,7 @@ function renderTorrentsView(isSilentRefresh = false) {
                 </div>
 
                 <div style="display:flex;flex-direction:column;gap:5px;min-width:0">
-                  <div class="torrent-prog-track" title="Solid: written to destination · Subtle: buffered in sliding window">
+                  <div class="torrent-prog-track" title="Solid: written to destination · Subtle: buffered ahead (${formatSize(bufAhead)}) + in-flight downloading (${formatSize(inFlight)})">
                     <div class="torrent-prog-window" style="width:${bufPct}%"></div>
                     <div class="torrent-prog-cloud ${job.status === 'completed' ? 'done' : (job.status === 'error' ? 'err' : '')}" style="width:${pct}%"></div>
                   </div>
@@ -9828,10 +9832,10 @@ function renderTorrentsView(isSilentRefresh = false) {
                     <span title="Download speed from peers">DL ↓ ${formatTorrentRate(downRate)}</span>
                     <span aria-hidden="true">·</span>
                     <span title="Upload speed to peers">UL ↑ ${formatTorrentRate(peerUpRate)}</span>
-                    ${targetUpRate > 0 ? `<span aria-hidden="true">·</span><span title="Write speed to ${escHtml(providerLabel)}">Write → ${formatTorrentRate(targetUpRate)}</span>` : ''}
+                    ${targetUpRate > 0 ? `<span aria-hidden="true">·</span><span title="Smoothed write speed to ${escHtml(providerLabel)}">Write → ${formatTorrentRate(targetUpRate)}</span>` : ''}
                   </div>
-                  <div class="torrent-meta-mono" style="font-size:11px;color:var(--color-text-faint)">
-                    Peers ${peersCount} (${seedsCount} seeds) · Buf ${formatSize(winBytes)} / ${formatSize(winCap)}
+                  <div class="torrent-meta-mono" style="font-size:11px;color:var(--color-text-faint)" title="Verified pieces buffered ahead plus partially downloaded in-flight blocks inside the sliding window">
+                    Peers ${peersCount} (${seedsCount} seeds) · Buf ${formatSize(winBytes)} / ${formatSize(winCap)}${(job.status === 'streaming' && (bufAhead > 0 || inFlight > 0)) ? ` (${formatSize(bufAhead)} ready · ${formatSize(inFlight)} in-flight)` : ''}
                   </div>
                 </div>
 
@@ -9890,7 +9894,7 @@ function renderTorrentsView(isSilentRefresh = false) {
           <span aria-hidden="true">·</span>
           <span>Peers ${totalPeers}</span>
           <span aria-hidden="true">·</span>
-          <span>Buffer ${formatSize(activeWindowBytes)} / ${windowCapMb} MiB per torrent</span>
+          <span title="${formatSize(activeBufferedAhead)} ready ahead · ${formatSize(activeInFlight)} in-flight downloading">Buffer ${formatSize(activeWindowBytes)} / ${windowCapMb} MiB per torrent${(activeBufferedAhead > 0 || activeInFlight > 0) ? ` (${formatSize(activeBufferedAhead)} ready · ${formatSize(activeInFlight)} in-flight)` : ''}</span>
         </div>
       </div>
       ${rowsHtml}

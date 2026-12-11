@@ -670,13 +670,13 @@
     }
     .transfer-queue-drawer{
       position:fixed;right:var(--space-5);bottom:var(--space-5);
-      width:440px;max-width:calc(100vw - 24px);max-height:72vh;
+      width:480px;max-width:calc(100vw - 24px);max-height:72vh;
       background:var(--color-surface);border:1px solid var(--color-border);
       border-radius:var(--radius-lg);box-shadow:var(--shadow-lg);
       display:flex;flex-direction:column;z-index:180;overflow:hidden
     }
     .transfer-queue-header{
-      display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);
+      display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px var(--space-2);
       padding:var(--space-3) var(--space-4);background:var(--color-surface-2);
       border-bottom:1px solid var(--color-divider)
     }
@@ -4802,6 +4802,7 @@ function renderTransferQueueUI() {
   }
   drawer.style.display = 'flex';
 
+  const hasAny = _transferQueue.length > 0;
   const hasFinished = _transferQueue.some(j => j.status === 'completed' || j.status === 'cancelled' || j.status === 'error');
   const hasPausable = _transferQueue.some(j => j.status === 'active' || j.status === 'queued');
   const hasResumable = _transferQueue.some(j => j.status === 'paused' || j.status === 'error');
@@ -4813,7 +4814,7 @@ function renderTransferQueueUI() {
         <span>Transfer Queue (${_transferQueue.length})</span>
         <span class="badge badge-primary" style="font-size:10px;padding:1px 6px" title="All uploads run sequentially 1 file at a time across all platforms">1 file at a time</span>
       </div>
-      <div style="display:flex;align-items:center;gap:4px">
+      <div style="display:flex;align-items:center;flex-wrap:wrap;gap:4px">
         ${hasPausable ? `
           <button class="btn btn-secondary btn-sm" onclick="pauseAllTransfers()" title="Pause all active transfers" style="padding:3px 7px;font-size:11px">
             <svg data-lucide="pause" width="12" height="12"></svg> Pause All
@@ -4827,6 +4828,11 @@ function renderTransferQueueUI() {
         ${hasFinished ? `
           <button class="btn btn-ghost btn-sm" onclick="clearCompletedTransfers()" title="Clear completed transfers" style="padding:3px 7px;font-size:11px">
             Clear Done
+          </button>
+        ` : ''}
+        ${hasAny ? `
+          <button class="btn btn-ghost btn-sm" onclick="cancelAllTransfers()" title="Cancel and remove all transfers from the queue" style="padding:3px 7px;font-size:11px;color:var(--color-error)">
+            <svg data-lucide="x-circle" width="12" height="12"></svg> Cancel All
           </button>
         ` : ''}
         <button class="btn btn-ghost btn-icon btn-sm" onclick="toggleTransferDrawer(false)" title="Minimize queue">
@@ -5279,6 +5285,16 @@ async function runResumableUploadJob(job) {
           conflict_action: job.conflictAction || 'replace',
         }
       });
+      const returnedUploadId = initRes.upload_id || initRes.sessionId || null;
+      if (job.status === 'cancelled') {
+        if (returnedUploadId) {
+          apiJSON('/api/transfers/upload/cancel', {
+            method: 'POST',
+            json: { upload_id: returnedUploadId }
+          }).catch(() => {});
+        }
+        return;
+      }
       if (job.status !== 'active') return;
       if (initRes.skipped) {
         job.status = 'completed';
@@ -5291,7 +5307,7 @@ async function runResumableUploadJob(job) {
       if (initRes.filename && initRes.filename !== job.file.name) {
         job.name = initRes.filename;
       }
-      job.uploadId = initRes.upload_id || initRes.sessionId;
+      job.uploadId = returnedUploadId;
       job.transferredBytes = Number(initRes.offset) || 0;
     } else {
       const stCtrl = new AbortController();
@@ -5362,6 +5378,7 @@ async function runResumableUploadJob(job) {
       }
     });
 
+    if (job.status !== 'active') return;
     job.status = 'completed';
     job.transferredBytes = job.totalBytes;
     job.speedBps = 0;
@@ -5608,6 +5625,38 @@ function clearCompletedTransfers() {
     }
   }
   renderTransferQueueUI();
+}
+
+function cancelAllTransfers() {
+  const count = _transferQueue.length;
+  if (count === 0) return;
+  const uploadIdsToCancel = [];
+  for (const job of _transferQueue) {
+    job.status = 'cancelled';
+    job.speedBps = 0;
+    if (job.abortCtrl) {
+      try { job.abortCtrl.abort(); } catch (_) {}
+      job.abortCtrl = null;
+    }
+    if (job.blobUrl) {
+      try { URL.revokeObjectURL(job.blobUrl); } catch (_) {}
+      job.blobUrl = null;
+    }
+    if (job.direction === 'upload' && job.uploadId) {
+      uploadIdsToCancel.push(job.uploadId);
+      job.uploadId = null;
+    }
+    job.chunks = [];
+  }
+  _transferQueue.length = 0;
+  if (uploadIdsToCancel.length > 0) {
+    apiJSON('/api/transfers/upload/cancel', {
+      method: 'POST',
+      json: { upload_ids: uploadIdsToCancel }
+    }).catch(() => {});
+  }
+  renderTransferQueueUI();
+  toast(`Cancelled and cleared ${count} item${count === 1 ? '' : 's'} from the transfer queue`, 'info');
 }
 
 const _activeDownloads = new Map();
@@ -9279,6 +9328,42 @@ async function confirmDeleteTorrent(jobId) {
   }
 }
 
+function promptCancelAllTorrents() {
+  if (!_adminMode) {
+    toast('Unlock Administrator Functions in Settings to manage torrents', 'error');
+    showAdminPinModal();
+    return;
+  }
+  const count = _torrentJobs.length;
+  if (!count) return;
+  showModal(`
+    <div class="modal-header">
+      <h3 class="modal-title">Cancel All Torrents</h3>
+      <button class="btn btn-ghost btn-icon" onclick="closeModal()"><svg data-lucide="x" width="16" height="16"></svg></button>
+    </div>
+    <div class="modal-body" style="font-size:var(--text-sm);color:var(--color-text-muted);line-height:1.5">
+      Cancel and remove all <strong style="color:var(--color-text)">${count} torrent${count === 1 ? '' : 's'}</strong> from the queue and clear all transient sliding-window buffers? Files already written to your destination drives will remain intact.
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" onclick="closeModal()">Keep</button>
+      <button class="btn btn-danger" onclick="confirmCancelAllTorrents()">Cancel All (${count})</button>
+    </div>
+  `);
+}
+
+async function confirmCancelAllTorrents() {
+  closeModal();
+  try {
+    const res = await apiJSON('/api/torrents/cancel-all', { method: 'POST' });
+    _torrentExpandedIds.clear();
+    await refreshTorrents(true);
+    const n = Number(res?.cancelled || 0);
+    toast(`Cancelled and cleared ${n} torrent${n === 1 ? '' : 's'} from the queue`, 'success');
+  } catch (e) {
+    toast(e.message || 'Failed to cancel all torrents', 'error');
+  }
+}
+
 function onTorrentProxyTypeChange() {
   const ptype = document.getElementById('tor-set-proxy-type')?.value || 'none';
   const isNone = ptype === 'none';
@@ -9873,12 +9958,19 @@ function renderTorrentsView(isSilentRefresh = false) {
   document.getElementById('content-area').innerHTML = `
     <div class="torrent-wrap">
       <div class="torrent-toolbar">
-        <div class="torrent-filter-bar" role="tablist" aria-label="Filter torrents">
-          <button class="torrent-filter-btn ${_torrentFilter==='all'?'active':''}" onclick="setTorrentFilter('all')">All (${counts.all})</button>
-          <button class="torrent-filter-btn ${_torrentFilter==='active'?'active':''}" onclick="setTorrentFilter('active')">Active (${counts.active})</button>
-          <button class="torrent-filter-btn ${_torrentFilter==='queued'?'active':''}" onclick="setTorrentFilter('queued')">Queued (${counts.queued})</button>
-          <button class="torrent-filter-btn ${_torrentFilter==='completed'?'active':''}" onclick="setTorrentFilter('completed')">Completed (${counts.completed})</button>
-          <button class="torrent-filter-btn ${_torrentFilter==='error'?'active':''}" onclick="setTorrentFilter('error')">Failed (${counts.error})</button>
+        <div style="display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2)">
+          <div class="torrent-filter-bar" role="tablist" aria-label="Filter torrents">
+            <button class="torrent-filter-btn ${_torrentFilter==='all'?'active':''}" onclick="setTorrentFilter('all')">All (${counts.all})</button>
+            <button class="torrent-filter-btn ${_torrentFilter==='active'?'active':''}" onclick="setTorrentFilter('active')">Active (${counts.active})</button>
+            <button class="torrent-filter-btn ${_torrentFilter==='queued'?'active':''}" onclick="setTorrentFilter('queued')">Queued (${counts.queued})</button>
+            <button class="torrent-filter-btn ${_torrentFilter==='completed'?'active':''}" onclick="setTorrentFilter('completed')">Completed (${counts.completed})</button>
+            <button class="torrent-filter-btn ${_torrentFilter==='error'?'active':''}" onclick="setTorrentFilter('error')">Failed (${counts.error})</button>
+          </div>
+          ${counts.all > 0 ? `
+            <button class="btn btn-ghost btn-sm" onclick="promptCancelAllTorrents()" title="Cancel and remove all torrents from the queue" style="padding:4px 9px;font-size:11px;color:var(--color-error)">
+              <svg data-lucide="x-circle" width="13" height="13"></svg> Cancel All
+            </button>
+          ` : ''}
         </div>
         <div class="torrent-summary-line">
           <span style="color:${_torrentWireguard.enabled ? 'var(--color-success)' : 'var(--color-text-muted)'};cursor:pointer" onclick="setSettingsTab('torrents');showView('settings')" title="${escHtml(_torrentWireguard.status_message || 'Click to configure WireGuard VPN (Torrent Traffic Only)')}">

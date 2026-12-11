@@ -2768,6 +2768,53 @@ class TorrentManager:
         self._wake_event.set()
         return True
 
+    def cancel_all_jobs(self, user="admin") -> int:
+        meta_files = []
+        job_ids = []
+        resumable_uris = []
+        with self._lock:
+            count = len(self._jobs)
+            if count == 0:
+                return 0
+            for job in self._jobs:
+                jid = job["id"]
+                job_ids.append(jid)
+                if job.get("meta_file"):
+                    meta_files.append(job["meta_file"])
+                job["status"] = "cancelled"
+                streamer = self._active_streamers.get(jid)
+                if streamer is not None:
+                    streamer.request_stop()
+                for f in job.get("files", []):
+                    uri = f.get("gdrive_resumable_uri")
+                    if uri:
+                        resumable_uris.append(uri)
+            self._jobs = []
+            self._save_jobs_unlocked()
+
+        for uri in resumable_uris:
+            try:
+                gdrive_manager.cancel_resumable_upload(uri)
+            except Exception:
+                pass
+        for mf in meta_files:
+            try:
+                Path(mf).unlink(missing_ok=True)
+            except Exception:
+                pass
+        for jid in job_ids:
+            shutil.rmtree(SCRATCH_ROOT / jid, ignore_errors=True)
+        self._log(
+            "All Torrents Cancelled",
+            "delete",
+            f"Cancelled and removed all {count} torrent{'s' if count != 1 else ''} from the queue",
+            drive="Torrents",
+            target="Queue",
+            user=user,
+        )
+        self._wake_event.set()
+        return count
+
     def _worker_loop(self):
         while True:
             self._wake_event.wait(timeout=1.5)

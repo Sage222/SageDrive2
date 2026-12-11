@@ -3654,7 +3654,14 @@ def complete_resumable_upload():
 @auth.require_admin
 def cancel_resumable_upload():
     b = request.get_json(force=True, silent=True) or {}
-    session_id = (
+    raw_ids = b.get("upload_ids") or b.get("session_ids") or b.get("sessionIds")
+    session_ids = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            sid = str(item or "").strip()
+            if sid:
+                session_ids.append(sid)
+    single_id = (
         b.get("sessionId")
         or b.get("upload_id")
         or b.get("session_id")
@@ -3662,23 +3669,30 @@ def cancel_resumable_upload():
         or request.args.get("upload_id")
         or ""
     ).strip()
+    if single_id:
+        session_ids.append(single_id)
+
     try:
-        with _upload_sessions_lock:
-            sess = _UPLOAD_SESSIONS.pop(session_id, None)
-        if sess:
+        cancelled_count = 0
+        for sid in dict.fromkeys(session_ids):
+            with _upload_sessions_lock:
+                sess = _UPLOAD_SESSIONS.pop(sid, None)
+            if not sess:
+                continue
+            cancelled_count += 1
             drive_type = sess.get("driveType")
-            if drive_type == "filejump" and sess.get("pipe"):
-                sess["pipe"].abort()
-            elif drive_type == "gdrive" and sess.get("resumableUri"):
-                gdrive_manager.cancel_resumable_upload(sess["resumableUri"])
-            elif drive_type == "onedrive" and sess.get("uploadUrl"):
-                onedrive_manager.cancel_resumable_upload(sess["uploadUrl"])
-            elif drive_type == "smb" and sess.get("destFull") and int(sess.get("offset") or 0) > 0:
-                try:
+            try:
+                if drive_type == "filejump" and sess.get("pipe"):
+                    sess["pipe"].abort()
+                elif drive_type == "gdrive" and sess.get("resumableUri"):
+                    gdrive_manager.cancel_resumable_upload(sess["resumableUri"])
+                elif drive_type == "onedrive" and sess.get("uploadUrl"):
+                    onedrive_manager.cancel_resumable_upload(sess["uploadUrl"])
+                elif drive_type == "smb" and sess.get("destFull") and int(sess.get("offset") or 0) > 0:
                     smb_manager.delete_path(sess["driveId"], sess["destFull"], False)
-                except Exception:
-                    pass
-        return jsonify({"ok": True})
+            except Exception:
+                pass
+        return jsonify({"ok": True, "cancelled": cancelled_count})
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 
@@ -4780,6 +4794,17 @@ def delete_torrent_job(job_id):
         return jsonify({"ok": True})
     except KeyError:
         return jsonify({"error": "Torrent job not found"}), 404
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/torrents/cancel-all", methods=["POST", "DELETE"])
+@auth.require_admin
+def cancel_all_torrent_jobs():
+    uname = (getattr(request, "user", None) or {}).get("username", "admin")
+    try:
+        count = _get_torrent_mgr().cancel_all_jobs(user=uname)
+        return jsonify({"ok": True, "cancelled": count})
     except Exception as e:
         return jsonify({"error": str(e)}), 400
 

@@ -1212,6 +1212,15 @@ def api_me():
         "admin_enabled": bool(s.get("admin_enabled", False)),
     })
 
+@app.post("/api/auth/download-ticket")
+@auth.require_auth
+def api_download_ticket():
+    t = auth._extract_request_token()
+    ticket = auth.create_download_ticket(t)
+    if not ticket:
+        return jsonify({"error": "Unauthorised"}), 401
+    return jsonify({"ticket": ticket, "expires_in": auth.DOWNLOAD_TICKET_TTL})
+
 @app.post("/api/auth/admin-mode")
 @auth.require_auth
 def api_admin_mode():

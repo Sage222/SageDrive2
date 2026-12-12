@@ -4690,6 +4690,70 @@ function buildFileDownloadUrl(f, type, driveId = null) {
   return `/api/gdrive/download/${encodeURIComponent(f.id)}?account_id=${encodeURIComponent(accId)}&dl=1`;
 }
 
+function isMobileOrLowMemBrowser() {
+  const ua = navigator.userAgent || '';
+  if (/Android|iPhone|iPad|iPod|Mobile|CriOS|FxiOS|SamsungBrowser/i.test(ua)) return true;
+  if (navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua)) return true; // iPadOS desktop UA
+  try {
+    if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 1024) {
+      return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+let _cachedDownloadTicket = { ticket: '', expiresAt: 0, forToken: '' };
+
+async function getNativeDownloadTicket() {
+  const now = Date.now();
+  if (
+    _cachedDownloadTicket.ticket &&
+    _cachedDownloadTicket.forToken === _token &&
+    _cachedDownloadTicket.expiresAt > now + 60000
+  ) {
+    return _cachedDownloadTicket.ticket;
+  }
+  try {
+    const res = await apiJSON('/api/auth/download-ticket', { method: 'POST' });
+    if (res && res.ticket) {
+      const ttlMs = Math.min(30 * 60 * 1000, Math.max(60 * 1000, (Number(res.expires_in) || 1800) * 1000));
+      _cachedDownloadTicket = { ticket: res.ticket, expiresAt: now + ttlMs, forToken: _token };
+      return res.ticket;
+    }
+  } catch (_) {}
+  return '';
+}
+
+async function triggerNativeBrowserDownload(baseUrl, filename) {
+  let finalUrl = baseUrl;
+  const sep = finalUrl.includes('?') ? '&' : '?';
+  const ticket = await getNativeDownloadTicket();
+  if (ticket) {
+    finalUrl = `${finalUrl}${sep}dl_ticket=${encodeURIComponent(ticket)}`;
+  } else if (_token) {
+    finalUrl = `${finalUrl}${sep}token=${encodeURIComponent(_token)}`;
+  }
+  const a = document.createElement('a');
+  a.href = finalUrl;
+  a.download = filename || 'download';
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { try { a.remove(); } catch (_) {} }, 2000);
+}
+
+function shouldUseNativeDirectDownload(fileSize, hasFileHandle) {
+  if (hasFileHandle) return false;
+  const sz = Number(fileSize) || 0;
+  if (isMobileOrLowMemBrowser()) {
+    // On mobile browsers, never buffer large or unknown-size files in JS RAM (prevents Aw, Snap! OOM at 100%)
+    return sz === 0 || sz >= 20 * 1024 * 1024;
+  }
+  // On desktop browsers without showSaveFilePicker (Firefox/Safari/iframes), stream >= 50 MiB natively to disk
+  return sz >= 50 * 1024 * 1024;
+}
+
 async function dlFile(fJson, type) {
   const f = parseFileArg(fJson);
   const accId = _activeDrive?.id || 'default';
@@ -4725,32 +4789,56 @@ async function dlFile(fJson, type) {
     }
     return;
   }
-  // For large files (>= 50 MB), attempt Direct-to-Disk streaming via File System Access API
-  // so multi-GB downloads write directly to disk without buffering in browser RAM.
+
+  const fileSize = Number(f.size) || 0;
+  const isMobile = isMobileOrLowMemBrowser();
+  // On desktop Chromium, attempt Direct-to-Disk streaming via File System Access API for >= 50 MiB files
   let fileHandle = null;
   const DIRECT_DISK_THRESHOLD = 50 * 1024 * 1024;
-  if (typeof window.showSaveFilePicker === 'function' && Number(f.size) >= DIRECT_DISK_THRESHOLD) {
+  if (!isMobile && typeof window.showSaveFilePicker === 'function' && fileSize >= DIRECT_DISK_THRESHOLD) {
     try {
       fileHandle = await window.showSaveFilePicker({ suggestedName: f.name });
     } catch (err) {
       if (err && err.name === 'AbortError') {
         return; // User cancelled the Save file dialog
       }
-      // SecurityError in cross-origin iframes or unsupported context: fall back to standard Blob stream
       fileHandle = null;
     }
   }
-  // Enqueue single file into the Resumable Transfer Queue Manager
-  enqueueDownloadFile(f, type, _activeDrive?.id || 'default', _activeDrive?.name || type, fileHandle);
+
+  // On phones or browsers without File System Access API, hand large files directly to the browser's
+  // native streaming download manager so multi-GB downloads save straight to storage with 0 MB JS RAM.
+  if (shouldUseNativeDirectDownload(fileSize, Boolean(fileHandle))) {
+    const dlUrl = buildFileDownloadUrl(f, type, accId);
+    await triggerNativeBrowserDownload(dlUrl, f.name);
+    toast(`Downloading "${f.name}" directly via your browser download manager`, 'info');
+    return;
+  }
+
+  // Enqueue smaller files or desktop File System Access downloads into the Resumable Transfer Queue Manager
+  enqueueDownloadFile(f, type, accId, _activeDrive?.name || type, fileHandle);
 }
 
-function queueSelectedDownloads(type) {
+async function queueSelectedDownloads(type) {
   const items = Array.from(_selectedItems.values());
   if (!items.length) return;
+  const accId = _activeDrive?.id || 'default';
   const filesOnly = items.filter(it => it.type !== 'folder');
   const foldersOnly = items.filter(it => it.type === 'folder');
+  let nativeStarted = 0;
   for (const f of filesOnly) {
-    enqueueDownloadFile(f, type, _activeDrive?.id || 'default', _activeDrive?.name || type);
+    if (shouldUseNativeDirectDownload(Number(f.size) || 0, false)) {
+      if (nativeStarted > 0) {
+        await new Promise(r => setTimeout(r, 350));
+      }
+      await triggerNativeBrowserDownload(buildFileDownloadUrl(f, type, accId), f.name);
+      nativeStarted++;
+    } else {
+      enqueueDownloadFile(f, type, accId, _activeDrive?.name || type);
+    }
+  }
+  if (nativeStarted > 0) {
+    toast(`Started ${nativeStarted} direct browser download${nativeStarted === 1 ? '' : 's'} (zero-RAM stream)`, 'info');
   }
   if (foldersOnly.length > 0 && filesOnly.length === 0) {
     downloadSelectedZip(type);
@@ -5447,6 +5535,23 @@ async function runResumableDownloadJob(job) {
     }
 
     const initialBytes = job.transferredBytes;
+    const IN_RAM_BLOB_CAP = isMobileOrLowMemBrowser() ? (25 * 1024 * 1024) : (64 * 1024 * 1024);
+
+    // Runtime OOM guard: if no direct-to-disk FileHandle is attached and the file exceeds safe JS RAM,
+    // immediately hand off to the browser's native streaming download manager so mobile tabs never Aw, Snap!
+    if (!diskWritable && job.totalBytes > IN_RAM_BLOB_CAP) {
+      try { ctrl.abort(); } catch (_) {}
+      job.chunks = [];
+      job.abortCtrl = null;
+      job.status = 'completed';
+      job.speedBps = 0;
+      const idx = _transferQueue.findIndex(j => j.id === job.id);
+      if (idx >= 0) _transferQueue.splice(idx, 1);
+      renderTransferQueueUI();
+      await triggerNativeBrowserDownload(job.url, job.name);
+      toast(`Handed off "${job.name}" to your browser download manager to prevent memory issues`, 'info');
+      return;
+    }
 
     if (r.body && r.body.getReader) {
       const reader = r.body.getReader();
@@ -5463,6 +5568,20 @@ async function runResumableDownloadJob(job) {
         if (diskWritable) {
           await diskWritable.write(value);
         } else {
+          if ((job.transferredBytes + value.byteLength) > IN_RAM_BLOB_CAP) {
+            try { reader.cancel(); } catch (_) {}
+            try { ctrl.abort(); } catch (_) {}
+            job.chunks = [];
+            job.abortCtrl = null;
+            job.status = 'completed';
+            job.speedBps = 0;
+            const idx = _transferQueue.findIndex(j => j.id === job.id);
+            if (idx >= 0) _transferQueue.splice(idx, 1);
+            renderTransferQueueUI();
+            await triggerNativeBrowserDownload(job.url, job.name);
+            toast(`Handed off "${job.name}" to your browser download manager`, 'info');
+            return;
+          }
           job.chunks.push(value);
         }
         job.transferredBytes += value.byteLength;

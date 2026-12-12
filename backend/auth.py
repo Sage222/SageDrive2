@@ -8,6 +8,8 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 USERS_FILE = DATA_DIR / "users.json"
 SESSIONS: dict = {}
 SESSION_TTL = int(os.environ.get("SESSION_TTL_HOURS", "24")) * 3600
+DOWNLOAD_TICKETS: dict = {}
+DOWNLOAD_TICKET_TTL = 6 * 3600  # 6 hours so mobile OS download managers can Range-resume large files
 
 MAX_FAILED_ATTEMPTS = 5
 LOCKOUT_SECONDS = 15 * 60  # 15 minutes (900 seconds)
@@ -83,6 +85,9 @@ def login(username, password):
 
 def logout(token):
     SESSIONS.pop(token, None)
+    stale = [k for k, v in list(DOWNLOAD_TICKETS.items()) if v.get("session_token") == token]
+    for k in stale:
+        DOWNLOAD_TICKETS.pop(k, None)
 
 def get_session(token):
     s = SESSIONS.get(token)
@@ -90,6 +95,36 @@ def get_session(token):
         return s
     SESSIONS.pop(token, None)
     return None
+
+def create_download_ticket(session_token):
+    s = get_session(session_token)
+    if not s:
+        return None
+    now = time.time()
+    expired = [k for k, v in list(DOWNLOAD_TICKETS.items()) if v.get("expires", 0) <= now or v.get("session_token") not in SESSIONS]
+    for k in expired:
+        DOWNLOAD_TICKETS.pop(k, None)
+    ticket = secrets.token_urlsafe(32)
+    DOWNLOAD_TICKETS[ticket] = {
+        "session_token": session_token,
+        "expires": min(s["expires"], now + DOWNLOAD_TICKET_TTL),
+    }
+    return ticket
+
+def resolve_download_ticket(ticket):
+    if not ticket:
+        return ""
+    rec = DOWNLOAD_TICKETS.get(ticket)
+    if not rec:
+        return ""
+    if rec.get("expires", 0) <= time.time():
+        DOWNLOAD_TICKETS.pop(ticket, None)
+        return ""
+    st = rec.get("session_token", "")
+    if not get_session(st):
+        DOWNLOAD_TICKETS.pop(ticket, None)
+        return ""
+    return st
 
 VALID_THEMES = {"obsidian", "midnight", "amethyst", "emerald", "ember"}
 DEFAULT_THEME = "obsidian"
@@ -140,6 +175,10 @@ def _extract_request_token():
         token = request.args.get("token", "").strip()
     if not token:
         token = request.cookies.get("sd_token", "")
+    if not token and request.method == "GET" and "/download" in (request.path or ""):
+        dl_ticket = request.args.get("dl_ticket", "").strip()
+        if dl_ticket:
+            token = resolve_download_ticket(dl_ticket)
     return token
 
 def require_auth(f):

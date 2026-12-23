@@ -119,7 +119,7 @@ MAX_TORRENT_FILE_BYTES = 15 * 1024 * 1024  # 15 MiB cap for .torrent metadata up
 DEFAULT_SETTINGS = {
     "listen_port": 51413,             # High unassigned port (avoids ISP/swarm throttling on 6881)
     "listen_interface": "0.0.0.0",
-    "window_mb": 128,                 # 128 MiB default (configurable 16..512 MiB)
+    "window_mb": 128,                 # 128 MiB default (configurable 16 MiB..3 GiB)
     "default_transfer_mode": "streaming",  # "streaming" (bounded buffer) | "temp_disk" (full-speed staging)
     "max_active_torrents": 2,         # Concurrent active torrents (1..10), each handling 1 file at a time
     "max_connections": 300,           # 10..1000 peers
@@ -916,7 +916,7 @@ class _ActiveJobStreamer:
 
     def _compute_window_pieces(self, window_bytes: int) -> int:
         needed = int(math.ceil(max(8 * 1024 * 1024, int(window_bytes)) / float(self.piece_length)))
-        return max(8, min(4096, self.num_pieces, needed))
+        return max(8, min(16384, self.num_pieces, needed))
 
     def request_stop(self):
         self._stop_event.set()
@@ -1793,7 +1793,7 @@ class TorrentManager:
             window_mb = int(raw.get("window_mb", DEFAULT_SETTINGS["window_mb"]))
         except Exception:
             window_mb = DEFAULT_SETTINGS["window_mb"]
-        window_mb = max(8, min(512, window_mb))
+        window_mb = max(8, min(3072, window_mb))
 
         try:
             max_active = int(raw.get("max_active_torrents", DEFAULT_SETTINGS["max_active_torrents"]))
@@ -3628,10 +3628,12 @@ class TorrentManager:
             })
         if buffer_saturated:
             up_str = f"{target_up_rate / 1024:.1f} KB/s" if target_up_rate < 1024 * 1024 else f"{target_up_rate / (1024 * 1024):.2f} MB/s"
+            buf_mb = max(1, buf_cap // (1024 * 1024))
+            buf_lbl = f"{buf_mb // 1024} GiB" if (buf_mb >= 1024 and buf_mb % 1024 == 0) else f"{buf_mb} MiB"
             hints.append({
                 "severity": "info",
                 "title": f"Streaming buffer full — waiting on {dest_label} upload ({up_str})",
-                "detail": f"The torrent engine already filled the {buf_cap // (1024 * 1024)} MiB sliding buffer and paused pulling new pieces until {dest_label} absorbs more data. Use Temp-Disk Staging mode if you want the torrent to finish downloading at full swarm speed first.",
+                "detail": f"The torrent engine already filled the {buf_lbl} sliding buffer and paused pulling new pieces until {dest_label} absorbs more data. Use Temp-Disk Staging mode if you want the torrent to finish downloading at full swarm speed first.",
             })
         if handle is not None and not buffer_saturated and connected_tot >= 10 and utp_peers > tcp_peers and dl_rate < 600 * 1024:
             hints.append({

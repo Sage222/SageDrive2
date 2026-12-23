@@ -8023,9 +8023,9 @@ async function renderSettings() {
             <div class="form-group">
               <label class="form-label" for="tor-set-window">Sliding Window Buffer Cap (Streaming Mode)</label>
               <select class="form-input" id="tor-set-window" ${_adminMode ? '' : 'disabled'}>
-                ${[16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512].map(mb => `<option value="${mb}" ${Number(_torrentSettings.window_mb || 128) === mb ? 'selected' : ''}>${mb} MiB${mb === 128 ? ' (Recommended High-Speed Default)' : ' peak transient buffer'}</option>`).join('')}
+                ${[16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024, 2048, 3072].map(mb => `<option value="${mb}" ${Number(_torrentSettings.window_mb || 128) === mb ? 'selected' : ''}>${formatWindowCap(mb)}${mb === 128 ? ' (Recommended Default)' : ' peak transient buffer'}</option>`).join('')}
               </select>
-              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Larger buffers keep dozens of pieces prefetched in parallel while chunks stream to NAS or cloud storage.</div>
+              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Backed by sparse temp disk (not RAM) and hole-punched as chunks finish uploading. Ensure <code style="font-family:var(--font-mono)">/tmp/sagedrive_torrents</code> has room for buffer × concurrent torrents.</div>
             </div>
             <div class="form-group">
               <label class="form-label" for="tor-set-max-active">Max Concurrent Active Torrents (1–10)</label>
@@ -10153,6 +10153,12 @@ async function saveTorrentSettings() {
   }
 }
 
+function formatWindowCap(mb) {
+  const v = Number(mb || 128);
+  if (v >= 1024 && v % 1024 === 0) return `${v / 1024} GiB`;
+  return `${v} MiB`;
+}
+
 function renderTorrentDiagnosticsDrawer(job) {
   const diag = _torrentDiagCache.get(job.id);
   if (!diag) {
@@ -10253,7 +10259,7 @@ function renderTorrentDiagnosticsDrawer(job) {
         <div class="torrent-meta-mono">
           <span>Engine Diagnostics</span>
           <span aria-hidden="true"> · </span>
-          <span>Mode: ${diag.transfer_mode === 'temp_disk' ? 'Temp-Disk Staging (Full Rarest-First)' : `Streaming (${Number(_torrentSettings.window_mb || 128)} MiB Window)`}</span>
+          <span>Mode: ${diag.transfer_mode === 'temp_disk' ? 'Temp-Disk Staging (Full Rarest-First)' : `Streaming (${formatWindowCap(_torrentSettings.window_mb || 128)} Window)`}</span>
           <span aria-hidden="true"> · </span>
           <span>Transport: ${escHtml(ses.transport_mode || 'TCP-only')}</span>
           ${scratch.free_bytes > 0 ? `<span aria-hidden="true"> · </span><span>Scratch Free: ${formatSize(scratch.free_bytes)}</span>` : ''}
@@ -10541,7 +10547,7 @@ function renderTorrentsView(isSilentRefresh = false) {
           <span aria-hidden="true">·</span>
           <span>Peers ${totalPeers}</span>
           <span aria-hidden="true">·</span>
-          <span title="${formatSize(activeBufferedAhead)} ready ahead · ${formatSize(activeInFlight)} in-flight downloading">Buffer ${formatSize(activeWindowBytes)} / ${windowCapMb} MiB${(activeBufferedAhead > 0 || activeInFlight > 0) ? ` (${formatSize(activeBufferedAhead)} ready · ${formatSize(activeInFlight)} in-flight)` : ''}</span>
+          <span title="${formatSize(activeBufferedAhead)} ready ahead · ${formatSize(activeInFlight)} in-flight downloading">Buffer ${formatSize(activeWindowBytes)} / ${formatWindowCap(windowCapMb)}${(activeBufferedAhead > 0 || activeInFlight > 0) ? ` (${formatSize(activeBufferedAhead)} ready · ${formatSize(activeInFlight)} in-flight)` : ''}</span>
         </div>
       </div>
       ${rowsHtml}
@@ -10957,7 +10963,7 @@ function renderAddTorrentModal() {
           <div style="font-size:11px;color:var(--color-text-muted);margin-top:5px;line-height:1.45">
             ${isTempMode
               ? `Downloads each file at unrestricted rarest-first swarm speed to temporary scratch storage, then uploads to ${escHtml(providerLabel)} and auto-deletes.${scratchFree > 0 ? ` <span class="torrent-meta-mono" style="color:var(--color-text)">Scratch free: ${formatSize(scratchFree)}</span>` : ''}`
-              : `Zero-disk stream: peak scratch stays within ${Number(_torrentSettings.window_mb || 128)} MiB and releases immediately after writing to ${escHtml(providerLabel)}.`}
+              : `Bounded-buffer stream: peak scratch stays within ${formatWindowCap(_torrentSettings.window_mb || 128)} and releases pieces immediately after writing to ${escHtml(providerLabel)}.`}
           </div>
         </div>
 

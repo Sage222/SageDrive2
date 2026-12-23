@@ -744,6 +744,16 @@
     .torrent-files-drawer{background:var(--color-bg);border-top:1px solid var(--color-divider);padding:var(--space-3) var(--space-4)}
     .torrent-file-row{display:grid;grid-template-columns:1fr 90px 140px 90px auto;align-items:center;gap:var(--space-3);padding:6px 0;border-bottom:1px solid var(--color-divider);font-size:12px}
     .torrent-file-row:last-child{border-bottom:none}
+    .torrent-diag-drawer{background:var(--color-bg);border-top:1px solid var(--color-divider);padding:var(--space-3) var(--space-4);display:flex;flex-direction:column;gap:var(--space-3)}
+    .torrent-diag-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);padding:var(--space-2) 0;border-top:1px solid var(--color-divider);border-bottom:1px solid var(--color-divider)}
+    .torrent-diag-metric-label{font-size:11px;color:var(--color-text-faint);margin-bottom:2px}
+    .torrent-diag-metric-val{font-size:12px;color:var(--color-text);font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+    .torrent-diag-metric-sub{font-size:11px;color:var(--color-text-muted);font-family:var(--font-mono);font-variant-numeric:tabular-nums;margin-top:2px}
+    .torrent-diag-hint{padding:8px 10px;border:1px solid var(--color-border);border-radius:var(--radius-sm);background:var(--color-surface);font-size:12px;line-height:1.45}
+    .torrent-diag-table{width:100%;border-collapse:collapse;font-size:11px;font-family:var(--font-mono);font-variant-numeric:tabular-nums}
+    .torrent-diag-table th{text-align:left;color:var(--color-text-faint);font-weight:500;padding:4px 8px 6px 0;border-bottom:1px solid var(--color-divider)}
+    .torrent-diag-table td{padding:5px 8px 5px 0;border-bottom:1px solid var(--color-divider);color:var(--color-text)}
+    .torrent-diag-table tr:last-child td{border-bottom:none}
     .torrent-dropzone{border:1px dashed var(--color-border);border-radius:var(--radius-md);padding:var(--space-6) var(--space-4);text-align:center;cursor:pointer;background:var(--color-surface-2);transition:border-color var(--transition-interactive),background var(--transition-interactive)}
     .torrent-dropzone:hover,.torrent-dropzone.dragover{border-color:var(--color-primary);background:var(--color-primary-highlight)}
     .torrent-folder-browser{border:1px solid var(--color-border);border-radius:var(--radius-md);background:var(--color-bg);max-height:175px;overflow-y:auto}
@@ -756,6 +766,7 @@
     @media(max-width:960px){
       .torrent-row-main{grid-template-columns:1fr;gap:var(--space-2)}
       .torrent-file-row{grid-template-columns:1fr auto;gap:var(--space-2)}
+      .torrent-diag-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
     }
   </style>
 </head>
@@ -903,13 +914,14 @@ let _oauthFormExpanded = false;
 let _loginLockoutTimer = null;
 let _torrentJobs = [];
 let _torrentSettings = {
-  listen_port:6881, listen_interface:'0.0.0.0', window_mb:128, max_active_torrents:2, max_connections:200, max_uploads:8,
-  download_rate_limit_kbps:0, upload_rate_limit_kbps:512, default_conflict_action:'keep_both',
-  enable_dht:true, enable_pex:true, enable_lsd:false, enable_upnp:true, enable_natpmp:true, enable_utp:true,
+  listen_port:51413, listen_interface:'0.0.0.0', window_mb:128, default_transfer_mode:'streaming',
+  max_active_torrents:2, max_connections:300, max_uploads:12,
+  download_rate_limit_kbps:0, upload_rate_limit_kbps:0, default_conflict_action:'keep_both',
+  enable_dht:true, enable_pex:true, enable_lsd:true, enable_upnp:true, enable_natpmp:true, enable_utp:false,
   encryption_mode:'enabled', anonymous_mode:false, extra_trackers:'',
   proxy_type:'none', proxy_hostname:'', proxy_port:1080, proxy_username:'', proxy_password:'', proxy_password_set:false,
   proxy_peer_connections:true, proxy_tracker_connections:true, proxy_hostnames:true, force_proxy:false,
-  engine_available:true, engine_version:'', engine_source:''
+  engine_available:true, engine_version:'', engine_source:'', scratch_disk:null, nat_status:null
 };
 let _torrentWireguard = {
   enabled: false,
@@ -930,6 +942,10 @@ let _wgInstallingClient = false;
 let _wgInstallNotice = null;
 let _torrentFilter = 'all';
 let _torrentExpandedIds = new Set();
+let _torrentDiagExpandedIds = new Set();
+let _torrentDiagCache = new Map();
+let _torrentScratchDisk = null;
+let _torrentNatStatus = null;
 let _torrentPollTimer = null;
 let _torrentModalState = null;
 let _currentFiles = [];
@@ -1719,7 +1735,7 @@ function renderSidebar() {
     </div>`;
   }
 
-  const activeTorCount = _torrentJobs.filter(j => ['streaming', 'fetching_metadata', 'queued'].includes(j.status)).length;
+  const activeTorCount = _torrentJobs.filter(j => ['streaming', 'fetching_metadata', 'downloading_temp', 'uploading_temp', 'queued'].includes(j.status)).length;
   html += `<div class="sidebar-item ${_view === 'torrents' ? 'active' : ''}"
                 data-view="torrents"
                 onclick="setView('torrents')"
@@ -7963,8 +7979,17 @@ async function renderSettings() {
         </div>
         <div class="card-body" style="display:flex;flex-direction:column;gap:var(--space-4)">
           <p style="font-size:var(--text-xs);color:var(--color-text-muted);line-height:1.55">
-            Streams verified BitTorrent pieces sequentially straight into Google Drive, FileJump, or Local SMB NAS using a high-throughput background prefetch sliding window and Linux hole-punching so container disk usage returns to 0 B. Note: <code style="font-family:var(--font-mono)">libtorrent-rasterbar</code> 2.0.11+ is the latest official Python wheel on PyPI (2.1.x refers to the unrelated rTorrent C++ library).
+            Supports both zero-disk <strong style="color:var(--color-text)">Streaming</strong> (bounded sliding window with Linux hole-punching) and <strong style="color:var(--color-text)">Temp-Disk Staging</strong> (full rarest-first download to temporary scratch storage, sequential cloud/NAS upload, then immediate auto-delete).
           </p>
+
+          <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 12px;border:1px solid var(--color-divider);border-radius:var(--radius-md);background:var(--color-surface-offset);font-size:11px;font-family:var(--font-mono);font-variant-numeric:tabular-nums;color:var(--color-text-muted)">
+            <span>Port ${Number(_torrentSettings.listen_port || 51413)}</span>
+            <span aria-hidden="true">·</span>
+            <span>Transport ${_torrentSettings.enable_utp ? 'TCP + uTP' : 'TCP-only (NAS/Docker Recommended)'}</span>
+            <span aria-hidden="true">·</span>
+            <span>NAT/UPnP ${escHtml((_torrentSettings.nat_status && _torrentSettings.nat_status.listen_error) ? 'Bind Error' : ((_torrentSettings.nat_status && _torrentSettings.nat_status.portmap_ok) ? 'Mapped' : 'Check Router/Host Net'))}</span>
+            ${(_torrentSettings.scratch_disk && _torrentSettings.scratch_disk.free_bytes > 0) ? `<span aria-hidden="true">·</span><span>Scratch Free ${formatSize(_torrentSettings.scratch_disk.free_bytes)} (${escHtml(_torrentSettings.scratch_disk.path || '/tmp/sagedrive_torrents')})</span>` : ''}
+          </div>
 
           ${!_torrentSettings.engine_available ? `
           <div style="padding:var(--space-3) var(--space-4);border:1px solid var(--color-warning);border-radius:var(--radius-md);background:color-mix(in oklab,var(--color-warning) 10%,transparent);display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);flex-wrap:wrap">
@@ -7990,7 +8015,7 @@ async function renderSettings() {
 
           <div class="form-row">
             <div class="form-group">
-              <label class="form-label" for="tor-set-window">Sliding Window Buffer Cap (Per Active Torrent)</label>
+              <label class="form-label" for="tor-set-window">Sliding Window Buffer Cap (Streaming Mode)</label>
               <select class="form-input" id="tor-set-window" ${_adminMode ? '' : 'disabled'}>
                 ${[16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512].map(mb => `<option value="${mb}" ${Number(_torrentSettings.window_mb || 128) === mb ? 'selected' : ''}>${mb} MiB${mb === 128 ? ' (Recommended High-Speed Default)' : ' peak transient buffer'}</option>`).join('')}
               </select>
@@ -7999,7 +8024,7 @@ async function renderSettings() {
             <div class="form-group">
               <label class="form-label" for="tor-set-max-active">Max Concurrent Active Torrents (1–10)</label>
               <select class="form-input" id="tor-set-max-active" ${_adminMode ? '' : 'disabled'}>
-                ${[1, 2, 3, 4, 5, 6, 8, 10].map(n => `<option value="${n}" ${Number(_torrentSettings.max_active_torrents || 2) === n ? 'selected' : ''}>${n} concurrent torrent${n === 1 ? '' : 's'} (each streams 1 file at a time)</option>`).join('')}
+                ${[1, 2, 3, 4, 5, 6, 8, 10].map(n => `<option value="${n}" ${Number(_torrentSettings.max_active_torrents || 2) === n ? 'selected' : ''}>${n} concurrent torrent${n === 1 ? '' : 's'} (1 file at a time per job)</option>`).join('')}
               </select>
               <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Additional torrents wait in queue and start automatically when a slot finishes.</div>
             </div>
@@ -8012,23 +8037,31 @@ async function renderSettings() {
             </div>
             <div class="form-group">
               <label class="form-label" for="tor-set-ul-limit">Upload Speed Cap (KB/s, 0 = unlimited)</label>
-              <input class="form-input" id="tor-set-ul-limit" type="number" min="0" max="1000000" value="${Number(_torrentSettings.upload_rate_limit_kbps ?? 512)}" ${_adminMode ? '' : 'disabled'} />
-              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Limits BitTorrent peer upload bandwidth so cloud/NAS writes are not starved.</div>
+              <input class="form-input" id="tor-set-ul-limit" type="number" min="0" max="1000000" value="${Number(_torrentSettings.upload_rate_limit_kbps ?? 0)}" ${_adminMode ? '' : 'disabled'} />
+              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Recommended: 0 (unlimited) so TCP ACKs and swarm reciprocity are never choked.</div>
             </div>
           </div>
 
           <div class="form-row">
             <div class="form-group">
               <label class="form-label" for="tor-set-peers">Max Peer Connections (10–1000)</label>
-              <input class="form-input" id="tor-set-peers" type="number" min="10" max="1000" value="${Number(_torrentSettings.max_connections ?? 200)}" ${_adminMode ? '' : 'disabled'} />
+              <input class="form-input" id="tor-set-peers" type="number" min="10" max="1000" value="${Number(_torrentSettings.max_connections ?? 300)}" ${_adminMode ? '' : 'disabled'} />
             </div>
             <div class="form-group">
               <label class="form-label" for="tor-set-uploads">Max Upload Slots (-1 = unlimited)</label>
-              <input class="form-input" id="tor-set-uploads" type="number" min="-1" max="200" value="${Number(_torrentSettings.max_uploads ?? 8)}" ${_adminMode ? '' : 'disabled'} />
+              <input class="form-input" id="tor-set-uploads" type="number" min="-1" max="200" value="${Number(_torrentSettings.max_uploads ?? 12)}" ${_adminMode ? '' : 'disabled'} />
             </div>
           </div>
 
           <div class="form-row">
+            <div class="form-group">
+              <label class="form-label" for="tor-set-transfer-mode">Default Transfer Mode</label>
+              <select class="form-input" id="tor-set-transfer-mode" ${_adminMode ? '' : 'disabled'}>
+                <option value="streaming" ${(_torrentSettings.default_transfer_mode || 'streaming') === 'streaming' ? 'selected' : ''}>Streaming (Bounded Buffer)</option>
+                <option value="temp_disk" ${_torrentSettings.default_transfer_mode === 'temp_disk' ? 'selected' : ''}>Temp-Disk Staging (Max Speed, Auto-Delete)</option>
+              </select>
+              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Can still be toggled per torrent when adding a magnet link or .torrent file.</div>
+            </div>
             <div class="form-group">
               <label class="form-label" for="tor-set-conflict">Default Filename Conflict Policy</label>
               <select class="form-input" id="tor-set-conflict" ${_adminMode ? '' : 'disabled'}>
@@ -8042,7 +8075,8 @@ async function renderSettings() {
           <div class="form-row">
             <div class="form-group">
               <label class="form-label" for="tor-set-port">BitTorrent Listen Port (TCP/UDP)</label>
-              <input class="form-input" id="tor-set-port" type="number" min="1024" max="65535" value="${Number(_torrentSettings.listen_port || 6881)}" ${_adminMode ? '' : 'disabled'} />
+              <input class="form-input" id="tor-set-port" type="number" min="1024" max="65535" value="${Number(_torrentSettings.listen_port || 51413)}" ${_adminMode ? '' : 'disabled'} />
+              <div style="font-size:11px;color:var(--color-text-faint);margin-top:3px">Default <code style="font-family:var(--font-mono)">51413</code> avoids ISP throttling on 6881. Forward on your router or use <code style="font-family:var(--font-mono)">network_mode: host</code> on Linux NAS.</div>
             </div>
             <div class="form-group">
               <label class="form-label" for="tor-set-iface">Network Bind Interface / IP</label>
@@ -8083,7 +8117,7 @@ async function renderSettings() {
             </div>
           </div>
 
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:var(--space-3);padding:var(--space-3);background:var(--color-surface-offset);border:1px solid var(--color-divider);border-radius:var(--radius-md)">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:var(--space-3);padding:var(--space-3);background:var(--color-surface-offset);border:1px solid var(--color-divider);border-radius:var(--radius-md)">
             <label style="display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-xs);color:var(--color-text);cursor:pointer">
               <input type="checkbox" id="tor-set-dht" ${_torrentSettings.enable_dht !== false ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
               Enable DHT (Trackerless Discovery)
@@ -8092,9 +8126,9 @@ async function renderSettings() {
               <input type="checkbox" id="tor-set-pex" ${_torrentSettings.enable_pex !== false ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
               Enable PEX (Peer Exchange)
             </label>
-            <label style="display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-xs);color:var(--color-text);cursor:pointer">
-              <input type="checkbox" id="tor-set-utp" ${_torrentSettings.enable_utp !== false ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
-              Enable uTP (UDP Transport)
+            <label style="display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-xs);color:var(--color-text);cursor:pointer" title="Leave unchecked for TCP-only (recommended inside Docker/NAS to prevent uTP LEDBAT speed throttling)">
+              <input type="checkbox" id="tor-set-utp" ${_torrentSettings.enable_utp ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
+              Enable uTP (Off = faster TCP-only in Docker)
             </label>
             <label style="display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-xs);color:var(--color-text);cursor:pointer">
               <input type="checkbox" id="tor-set-upnp" ${_torrentSettings.enable_upnp !== false ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
@@ -8105,7 +8139,7 @@ async function renderSettings() {
               Enable NAT-PMP Port Mapping
             </label>
             <label style="display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-xs);color:var(--color-text);cursor:pointer">
-              <input type="checkbox" id="tor-set-lsd" ${_torrentSettings.enable_lsd ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
+              <input type="checkbox" id="tor-set-lsd" ${_torrentSettings.enable_lsd !== false ? 'checked' : ''} ${_adminMode ? '' : 'disabled'} />
               Enable LSD (Local Peer Discovery)
             </label>
           </div>
@@ -9273,13 +9307,48 @@ function formatTorrentEta(seconds) {
 function updateSidebarTorrentCount() {
   const el = document.getElementById('sidebar-torrents-count');
   if (!el) return;
-  const activeCount = _torrentJobs.filter(j => ['streaming', 'fetching_metadata', 'queued'].includes(j.status)).length;
+  const activeCount = _torrentJobs.filter(j => ['streaming', 'fetching_metadata', 'downloading_temp', 'uploading_temp', 'queued'].includes(j.status)).length;
   if (activeCount > 0) {
     el.textContent = String(activeCount);
     el.style.display = 'inline';
   } else {
     el.textContent = '';
     el.style.display = 'none';
+  }
+}
+
+async function fetchTorrentJobDiagnostics(jobId, rerender = true) {
+  if (!_token || !jobId) return;
+  try {
+    const diag = await apiJSON(`/api/torrents/${encodeURIComponent(jobId)}/diagnostics`);
+    _torrentDiagCache.set(jobId, diag);
+    if (rerender && _view === 'torrents') renderTorrentsView(true);
+  } catch (_) {}
+}
+
+async function toggleTorrentDiagnostics(jobId) {
+  if (_torrentDiagExpandedIds.has(jobId)) {
+    _torrentDiagExpandedIds.delete(jobId);
+    renderTorrentsView(true);
+    return;
+  }
+  _torrentDiagExpandedIds.add(jobId);
+  renderTorrentsView(true);
+  await fetchTorrentJobDiagnostics(jobId, true);
+}
+
+async function reannounceTorrentJob(jobId) {
+  if (!_adminMode) {
+    toast('Unlock Administrator Functions in Settings to re-announce torrents', 'error');
+    showAdminPinModal();
+    return;
+  }
+  try {
+    const res = await apiJSON(`/api/torrents/${encodeURIComponent(jobId)}/reannounce`, { method: 'POST' });
+    toast(res.message || (res.ok ? 'Re-announced to trackers and DHT' : 'Could not re-announce'), res.ok ? 'success' : 'error');
+    await fetchTorrentJobDiagnostics(jobId, true);
+  } catch (e) {
+    toast('Re-announce failed: ' + e.message, 'error');
   }
 }
 
@@ -9296,6 +9365,16 @@ async function refreshTorrents(silent = false) {
     if (data && data.wireguard) {
       _torrentWireguard = data.wireguard;
     }
+    if (data && data.scratch_disk) {
+      _torrentScratchDisk = data.scratch_disk;
+    }
+    if (data && data.nat_status) {
+      _torrentNatStatus = data.nat_status;
+    }
+    if (_view === 'torrents' && _torrentDiagExpandedIds.size > 0) {
+      const ids = Array.from(_torrentDiagExpandedIds).filter(id => _torrentJobs.some(j => j.id === id));
+      await Promise.all(ids.map(id => fetchTorrentJobDiagnostics(id, false)));
+    }
     updateSidebarTorrentCount();
     if (_view === 'torrents') {
       renderTorrentsView(true);
@@ -9311,11 +9390,11 @@ function startTorrentPolling() {
   if (_torrentPollTimer) clearTimeout(_torrentPollTimer);
   const tick = async () => {
     if (!_token) return;
-    const hasActive = _torrentJobs.some(j => ['streaming', 'fetching_metadata', 'queued'].includes(j.status));
+    const hasActive = _torrentJobs.some(j => ['streaming', 'fetching_metadata', 'downloading_temp', 'uploading_temp', 'queued'].includes(j.status));
     if (_view === 'torrents' || hasActive) {
       await refreshTorrents(true);
     }
-    const nextMs = (_view === 'torrents' && hasActive) ? 1500 : (hasActive ? 3000 : (_view === 'torrents' ? 4000 : 12000));
+    const nextMs = (_view === 'torrents' && (hasActive || _torrentDiagExpandedIds.size > 0)) ? 1500 : (hasActive ? 3000 : (_view === 'torrents' ? 4000 : 12000));
     _torrentPollTimer = setTimeout(tick, nextMs);
   };
   _torrentPollTimer = setTimeout(tick, 2000);
@@ -9342,11 +9421,14 @@ function getTorrentProviderLabel(provider) {
 }
 
 function getTorrentStatusInfo(status, provider = '') {
+  const target = provider ? getTorrentProviderLabel(provider) : 'Storage';
   switch (status) {
-    case 'streaming': {
-      const target = provider ? getTorrentProviderLabel(provider) : 'Storage';
+    case 'streaming':
       return { label: `Streaming to ${target}`, cls: 'torrent-status-streaming', icon: 'radio' };
-    }
+    case 'downloading_temp':
+      return { label: 'Downloading to Temp Disk', cls: 'torrent-status-streaming', icon: 'hard-drive' };
+    case 'uploading_temp':
+      return { label: `Uploading to ${target}`, cls: 'torrent-status-completed', icon: 'upload-cloud' };
     case 'fetching_metadata': return { label: 'Fetching Metadata', cls: 'torrent-status-streaming', icon: 'loader' };
     case 'queued': return { label: 'Queued', cls: 'torrent-status-queued', icon: 'clock' };
     case 'paused': return { label: 'Paused', cls: 'torrent-status-paused', icon: 'pause-circle' };
@@ -9842,14 +9924,15 @@ async function saveTorrentSettings() {
     return Number.isFinite(n) ? n : fallback;
   };
   const payload = {
-    listen_port: intVal('tor-set-port', 6881),
+    listen_port: intVal('tor-set-port', 51413),
     listen_interface: (document.getElementById('tor-set-iface')?.value || '0.0.0.0').trim() || '0.0.0.0',
     window_mb: intVal('tor-set-window', 128),
+    default_transfer_mode: document.getElementById('tor-set-transfer-mode')?.value || 'streaming',
     max_active_torrents: intVal('tor-set-max-active', 2),
-    max_connections: intVal('tor-set-peers', 200),
-    max_uploads: intVal('tor-set-uploads', 8),
+    max_connections: intVal('tor-set-peers', 300),
+    max_uploads: intVal('tor-set-uploads', 12),
     download_rate_limit_kbps: intVal('tor-set-limit', 0),
-    upload_rate_limit_kbps: intVal('tor-set-ul-limit', 512),
+    upload_rate_limit_kbps: intVal('tor-set-ul-limit', 0),
     default_conflict_action: document.getElementById('tor-set-conflict')?.value || 'keep_both',
     encryption_mode: document.getElementById('tor-set-enc')?.value || 'enabled',
     anonymous_mode: Boolean(document.getElementById('tor-set-anon')?.checked),
@@ -9882,6 +9965,147 @@ async function saveTorrentSettings() {
   }
 }
 
+function renderTorrentDiagnosticsDrawer(job) {
+  const diag = _torrentDiagCache.get(job.id);
+  if (!diag) {
+    return `
+      <div class="torrent-diag-drawer">
+        <div style="font-size:12px;color:var(--color-text-muted)">Loading live peer, transport, and NAT diagnostics...</div>
+      </div>
+    `;
+  }
+  const h = diag.handle || {};
+  const p = diag.peers || {};
+  const tr = diag.trackers || {};
+  const ses = diag.session || {};
+  const nat = ses.nat_status || {};
+  const scratch = ses.scratch_disk || {};
+  const hints = Array.isArray(diag.hints) ? diag.hints : [];
+  const topPeers = Array.isArray(p.top_peers) ? p.top_peers : [];
+  const alerts = Array.isArray(ses.recent_alerts) ? ses.recent_alerts.slice(0, 6) : [];
+  const natLabel = nat.listen_error
+    ? `Bind error`
+    : (nat.portmap_ok ? 'UPnP/NAT-PMP Mapped' : (p.incoming_peers > 0 ? 'Incoming OK' : 'Outbound Only'));
+  const natColor = nat.listen_error
+    ? 'var(--color-error)'
+    : ((nat.portmap_ok || p.incoming_peers > 0) ? 'var(--color-success)' : 'var(--color-warning)');
+
+  const hintsHtml = hints.length ? `
+    <div style="display:flex;flex-direction:column;gap:6px">
+      ${hints.map(hint => {
+        const sev = hint.severity || 'info';
+        const sevLbl = sev === 'error' ? 'Error' : (sev === 'warn' ? 'Warning' : (sev === 'ok' ? 'Healthy' : 'Hint'));
+        const sevCol = sev === 'error' ? 'var(--color-error)' : (sev === 'warn' ? 'var(--color-warning)' : (sev === 'ok' ? 'var(--color-success)' : 'var(--color-primary)'));
+        return `
+          <div class="torrent-diag-hint">
+            <span style="font-weight:600;color:${sevCol}">${sevLbl}</span>
+            <span aria-hidden="true" style="color:var(--color-text-faint)"> · </span>
+            <span style="font-weight:600;color:var(--color-text)">${escHtml(hint.title || '')}</span>
+            <span style="color:var(--color-text-muted)"> — ${escHtml(hint.detail || '')}</span>
+          </div>
+        `;
+      }).join('')}
+    </div>
+  ` : '';
+
+  const peersTableHtml = topPeers.length ? `
+    <div>
+      <div style="font-size:11px;color:var(--color-text-muted);margin-bottom:4px">Top Active Peers (${topPeers.length} shown of ${Number(h.peers_total || topPeers.length)})</div>
+      <div style="overflow-x:auto">
+        <table class="torrent-diag-table">
+          <thead>
+            <tr>
+              <th>Peer</th>
+              <th>Proto</th>
+              <th>Dir</th>
+              <th>State</th>
+              <th style="text-align:right">Down</th>
+              <th style="text-align:right">Up</th>
+              <th style="text-align:right">Has</th>
+              <th>Client</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${topPeers.map(pr => `
+              <tr>
+                <td>${escHtml(pr.ip || '')}</td>
+                <td style="color:${pr.protocol === 'uTP' ? 'var(--color-warning)' : 'var(--color-text)'}">${escHtml(pr.protocol || 'TCP')}</td>
+                <td>${escHtml(pr.direction === 'in' ? 'In' : 'Out')}</td>
+                <td style="color:${pr.state === 'downloading' ? 'var(--color-success)' : (pr.state === 'choked' ? 'var(--color-text-faint)' : 'var(--color-text-muted)')}">${escHtml(pr.state || '')}</td>
+                <td style="text-align:right">${formatTorrentRate(pr.down_rate || 0)}</td>
+                <td style="text-align:right">${formatTorrentRate(pr.up_rate || 0)}</td>
+                <td style="text-align:right">${Number(pr.progress || 0).toFixed(0)}%</td>
+                <td style="color:var(--color-text-muted);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escHtml(pr.client || '')}">${escHtml(pr.client || '')}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  ` : `<div style="font-size:11px;color:var(--color-text-faint)">${h.active ? 'No active peer rows reported yet — waiting for peer handshakes.' : 'Torrent is not currently active.'}</div>`;
+
+  const alertsHtml = alerts.length ? `
+    <div style="border-top:1px solid var(--color-divider);padding-top:var(--space-2)">
+      <div style="font-size:11px;color:var(--color-text-muted);margin-bottom:4px">Recent Engine Alerts</div>
+      <div style="display:flex;flex-direction:column;gap:3px;font-size:11px;font-family:var(--font-mono);color:var(--color-text-faint)">
+        ${alerts.map(al => `
+          <div>
+            <span style="color:${al.severity === 'error' ? 'var(--color-error)' : 'var(--color-warning)'}">${escHtml(al.type || 'alert')}</span>
+            <span> · ${escHtml(al.message || '')}${al.count > 1 ? ` (×${al.count})` : ''}</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  ` : '';
+
+  return `
+    <div class="torrent-diag-drawer">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);flex-wrap:wrap;font-size:11px;color:var(--color-text-muted)">
+        <div class="torrent-meta-mono">
+          <span>Engine Diagnostics</span>
+          <span aria-hidden="true"> · </span>
+          <span>Mode: ${diag.transfer_mode === 'temp_disk' ? 'Temp-Disk Staging (Full Rarest-First)' : `Streaming (${Number(_torrentSettings.window_mb || 128)} MiB Window)`}</span>
+          <span aria-hidden="true"> · </span>
+          <span>Transport: ${escHtml(ses.transport_mode || 'TCP-only')}</span>
+          ${scratch.free_bytes > 0 ? `<span aria-hidden="true"> · </span><span>Scratch Free: ${formatSize(scratch.free_bytes)}</span>` : ''}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          ${h.active ? `<button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="reannounceTorrentJob('${escAttr(job.id)}')"><svg data-lucide="radio" width="12" height="12"></svg> Re-announce</button>` : ''}
+          <button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="setSettingsTab('torrents');showView('settings')"><svg data-lucide="settings" width="12" height="12"></svg> Engine Settings</button>
+        </div>
+      </div>
+
+      ${hintsHtml}
+
+      <div class="torrent-diag-grid">
+        <div>
+          <div class="torrent-diag-metric-label">Transport Split</div>
+          <div class="torrent-diag-metric-val">TCP ${Number(p.tcp_peers || 0)} · uTP ${Number(p.utp_peers || 0)}</div>
+          <div class="torrent-diag-metric-sub">TCP ${formatTorrentRate(p.tcp_down_rate || 0)} · uTP ${formatTorrentRate(p.utp_down_rate || 0)}</div>
+        </div>
+        <div>
+          <div class="torrent-diag-metric-label">Peer Activity</div>
+          <div class="torrent-diag-metric-val">${Number(p.unchoked_peers || 0)} unchoked · ${Number(p.choked_peers || 0)} choked</div>
+          <div class="torrent-diag-metric-sub">In ${Number(p.incoming_peers || 0)} · Out ${Number(p.outgoing_peers || 0)} · Seeds ${Number(h.seeds_total || 0)}</div>
+        </div>
+        <div>
+          <div class="torrent-diag-metric-label">Piece &amp; Disk Pipeline</div>
+          <div class="torrent-diag-metric-val">${Number(h.active_pieces_in_flight || 0)} pieces in-flight</div>
+          <div class="torrent-diag-metric-sub">Disk Q ${formatSize(h.disk_queue_bytes || 0)}${h.piece_length ? ` · Piece ${formatSize(h.piece_length)}` : ''}</div>
+        </div>
+        <div>
+          <div class="torrent-diag-metric-label">Port &amp; Trackers</div>
+          <div class="torrent-diag-metric-val" style="color:${natColor}">Port ${Number(ses.listen_port || 51413)} · ${natLabel}</div>
+          <div class="torrent-diag-metric-sub">Trackers ${Number(tr.working || 0)}/${Number(tr.total || 0)} ok${tr.errors ? ` · ${tr.errors} err` : ''}</div>
+        </div>
+      </div>
+
+      ${peersTableHtml}
+      ${alertsHtml}
+    </div>
+  `;
+}
+
 function renderTorrentsView(isSilentRefresh = false) {
   if (_view !== 'torrents') return;
   if (!isSilentRefresh) {
@@ -9897,22 +10121,23 @@ function renderTorrentsView(isSilentRefresh = false) {
     </button>
   `);
 
+  const activeStates = ['streaming', 'fetching_metadata', 'downloading_temp', 'uploading_temp'];
   const counts = {
     all: _torrentJobs.length,
-    active: _torrentJobs.filter(j => ['streaming', 'fetching_metadata'].includes(j.status)).length,
+    active: _torrentJobs.filter(j => activeStates.includes(j.status)).length,
     queued: _torrentJobs.filter(j => ['queued', 'paused'].includes(j.status)).length,
     completed: _torrentJobs.filter(j => j.status === 'completed').length,
     error: _torrentJobs.filter(j => j.status === 'error').length,
   };
   const filtered = _torrentJobs.filter(j => {
-    if (_torrentFilter === 'active') return ['streaming', 'fetching_metadata'].includes(j.status);
+    if (_torrentFilter === 'active') return activeStates.includes(j.status);
     if (_torrentFilter === 'queued') return ['queued', 'paused'].includes(j.status);
     if (_torrentFilter === 'completed') return j.status === 'completed';
     if (_torrentFilter === 'error') return j.status === 'error';
     return true;
   });
 
-  const activeJobs = _torrentJobs.filter(j => ['streaming', 'fetching_metadata'].includes(j.status));
+  const activeJobs = _torrentJobs.filter(j => activeStates.includes(j.status));
   const activeBufferedAhead = activeJobs.reduce((acc, j) => acc + Number(j.stats?.buffered_ahead_bytes ?? j.stats?.window_bytes ?? 0), 0);
   const activeInFlight = activeJobs.reduce((acc, j) => acc + Number(j.stats?.in_flight_bytes || 0), 0);
   const activeWindowBytes = activeJobs.reduce((acc, j) => acc + Number(j.stats?.window_bytes || 0), 0);
@@ -9922,31 +10147,39 @@ function renderTorrentsView(isSilentRefresh = false) {
   const totalPeers = activeJobs.reduce((acc, j) => acc + Number(j.stats?.peers || 0), 0);
   const windowCapMb = Number((_torrentSettings && _torrentSettings.window_mb) || 128);
   const maxActiveTorrents = Number((_torrentSettings && _torrentSettings.max_active_torrents) || 2);
+  const transportLabel = (_torrentWireguard.enabled && _torrentWireguard.tunnel_mode === 'wireproxy')
+    ? 'TCP-only (WG)'
+    : (_torrentSettings && _torrentSettings.enable_utp ? 'TCP + uTP' : 'TCP-only');
 
   const rowsHtml = filtered.length
     ? `<div class="torrent-list-panel">
         ${filtered.map((job, idx) => {
           const dest = job.destination || {};
           const providerLabel = getTorrentProviderLabel(dest.provider);
+          const isTempMode = job.transfer_mode === 'temp_disk';
           const st = getTorrentStatusInfo(job.status, dest.provider);
           const stats = job.stats || {};
           const total = Number(stats.total_bytes || 0);
           const uploaded = Number(stats.uploaded_bytes || 0);
+          const downloaded = Number(stats.downloaded_bytes ?? uploaded);
           const bufAhead = Number(stats.buffered_ahead_bytes ?? stats.window_bytes ?? 0);
           const inFlight = Number(stats.in_flight_bytes || 0);
           const winBytes = Number(stats.window_bytes || (bufAhead + inFlight));
           const winCap = Number(stats.window_cap_bytes || (windowCapMb * 1024 * 1024));
-          const pct = job.status === 'completed' ? 100 : (total > 0 ? Math.min(100, Math.round((uploaded / total) * 1000) / 10) : 0);
-          const bufPct = total > 0 ? Math.min(100, pct + Math.round((winBytes / total) * 1000) / 10) : 0;
+          const isDownloadingTemp = job.status === 'downloading_temp';
+          const progBytes = isDownloadingTemp ? downloaded : uploaded;
+          const pct = job.status === 'completed' ? 100 : (total > 0 ? Math.min(100, Math.round((progBytes / total) * 1000) / 10) : 0);
+          const bufPct = isTempMode ? pct : (total > 0 ? Math.min(100, pct + Math.round((winBytes / total) * 1000) / 10) : 0);
           const selectedCount = (job.files || []).filter(f => f.selected !== false).length;
           const completedFilesCount = (job.files || []).filter(f => f.selected !== false && f.status === 'completed').length;
-          const activeFileObj = (job.files || []).find(f => f.status === 'streaming');
+          const activeFileObj = (job.files || []).find(f => ['streaming', 'downloading_temp', 'uploading_temp'].includes(f.status));
           const activeFileName = job.active_file || (activeFileObj ? (activeFileObj.relative_path || activeFileObj.name) : '');
           const isExpanded = _torrentExpandedIds.has(job.id);
-          const canPause = ['streaming', 'fetching_metadata', 'queued'].includes(job.status);
+          const isDiagOpen = _torrentDiagExpandedIds.has(job.id);
+          const canPause = [...activeStates, 'queued'].includes(job.status);
           const canResume = job.status === 'paused';
           const canRetry = job.status === 'error';
-          const isActiveOrQueued = ['streaming', 'fetching_metadata', 'queued', 'paused'].includes(job.status);
+          const isActiveOrQueued = [...activeStates, 'queued', 'paused'].includes(job.status);
           const downRate = Number(stats.download_rate || 0);
           const peerUpRate = Number(stats.peer_upload_rate || 0);
           const targetUpRate = Number(stats.upload_rate || 0);
@@ -9954,22 +10187,23 @@ function renderTorrentsView(isSilentRefresh = false) {
           const seedsCount = Number(stats.seeds || 0);
           const etaLabel = job.status === 'completed'
             ? 'Completed'
-            : (['streaming', 'fetching_metadata', 'queued'].includes(job.status)
+            : ([...activeStates, 'queued'].includes(job.status)
                 ? `ETA ${formatTorrentEta(stats.eta_seconds)}`
                 : 'ETA —');
+          const modeNote = isTempMode ? 'Temp-Disk' : 'Streaming';
 
           const filesDrawer = isExpanded ? `
             <div class="torrent-files-drawer">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);margin-bottom:var(--space-2);font-size:11px;color:var(--color-text-muted)">
-                <span>Queue #${idx + 1} · Sequential 1-file-at-a-time stream · InfoHash <code style="font-family:var(--font-mono)">${escHtml((job.info_hash || '').slice(0, 16))}</code> · Policy: ${escHtml(dest.conflict_action || 'keep_both')}</span>
+                <span>Queue #${idx + 1} · ${isTempMode ? 'Temp-Disk Staging (auto-deletes after upload)' : 'Bounded sliding stream'} · InfoHash <code style="font-family:var(--font-mono)">${escHtml((job.info_hash || '').slice(0, 16))}</code> · Policy: ${escHtml(dest.conflict_action || 'keep_both')}</span>
                 <button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="openTorrentDestination('${escAttr(job.id)}')">
                   <svg data-lucide="folder-open" width="12" height="12"></svg> Open Destination
                 </button>
               </div>
               ${(job.files && job.files.length) ? job.files.map(f => {
                 const fSize = Number(f.size || 0);
-                const fUp = Number(f.uploaded_bytes || 0);
-                const fPct = f.status === 'completed' ? 100 : (fSize > 0 ? Math.min(100, Math.round((fUp / fSize) * 100)) : 0);
+                const fCur = f.status === 'downloading_temp' ? Number(f.downloaded_bytes || 0) : Number(f.uploaded_bytes || 0);
+                const fPct = f.status === 'completed' ? 100 : (fSize > 0 ? Math.min(100, Math.round((fCur / fSize) * 100)) : 0);
                 const fSt = getTorrentStatusInfo(f.status, dest.provider);
                 return `
                   <div class="torrent-file-row">
@@ -9994,6 +10228,8 @@ function renderTorrentsView(isSilentRefresh = false) {
             </div>
           ` : '';
 
+          const diagDrawer = isDiagOpen ? renderTorrentDiagnosticsDrawer(job) : '';
+
           return `
             <div class="torrent-row">
               <div class="torrent-row-main">
@@ -10006,23 +10242,25 @@ function renderTorrentsView(isSilentRefresh = false) {
                     <span aria-hidden="true">·</span>
                     <span>${escHtml(dest.folder_path || '/')}</span>
                     <span aria-hidden="true">·</span>
+                    <span>${modeNote}</span>
+                    <span aria-hidden="true">·</span>
                     <span class="torrent-meta-mono">${selectedCount ? `${completedFilesCount}/${selectedCount} file${selectedCount === 1 ? '' : 's'}` : 'Resolving files'}</span>
                     <span aria-hidden="true">·</span>
                     <span class="torrent-meta-mono">Size ${total > 0 ? formatSize(total) : 'Resolving…'}</span>
                   </div>
-                  ${activeFileName && job.status === 'streaming'
-                    ? `<div style="font-size:11px;color:var(--color-text-muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Currently downloading: ${escHtml(activeFileName)}">Downloading: <span style="color:var(--color-text)">${escHtml(activeFileName)}</span></div>`
+                  ${activeFileName && activeStates.includes(job.status)
+                    ? `<div style="font-size:11px;color:var(--color-text-muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="Active file: ${escHtml(activeFileName)}">${job.status === 'uploading_temp' ? 'Uploading' : 'Downloading'}: <span style="color:var(--color-text)">${escHtml(activeFileName)}</span></div>`
                     : ''}
                   ${job.error_message ? `<div style="font-size:11px;color:var(--color-error);margin-top:4px">${escHtml(job.error_message)}</div>` : ''}
                 </div>
 
                 <div style="display:flex;flex-direction:column;gap:5px;min-width:0">
-                  <div class="torrent-prog-track" title="Solid: written to destination · Subtle: buffered ahead (${formatSize(bufAhead)}) + in-flight downloading (${formatSize(inFlight)})">
+                  <div class="torrent-prog-track" title="${isDownloadingTemp ? `Temp-Disk Phase 1: ${formatSize(downloaded)} of ${formatSize(total)} downloaded` : `Solid: written to destination · Subtle: buffered ahead (${formatSize(bufAhead)}) + in-flight (${formatSize(inFlight)})`}">
                     <div class="torrent-prog-window" style="width:${bufPct}%"></div>
                     <div class="torrent-prog-cloud ${job.status === 'completed' ? 'done' : (job.status === 'error' ? 'err' : '')}" style="width:${pct}%"></div>
                   </div>
                   <div class="torrent-meta-inline torrent-meta-mono" style="margin-top:0;justify-content:space-between">
-                    <span>${pct.toFixed(1)}% · ${formatSize(uploaded)} / ${total > 0 ? formatSize(total) : '—'}</span>
+                    <span>${pct.toFixed(1)}% · ${formatSize(progBytes)} / ${total > 0 ? formatSize(total) : '—'}${isDownloadingTemp ? ' (temp)' : ''}</span>
                     <span>${etaLabel}</span>
                   </div>
                 </div>
@@ -10038,8 +10276,10 @@ function renderTorrentsView(isSilentRefresh = false) {
                     <span title="Upload speed to peers">UL ↑ ${formatTorrentRate(peerUpRate)}</span>
                     ${targetUpRate > 0 ? `<span aria-hidden="true">·</span><span title="Smoothed write speed to ${escHtml(providerLabel)}">Write → ${formatTorrentRate(targetUpRate)}</span>` : ''}
                   </div>
-                  <div class="torrent-meta-mono" style="font-size:11px;color:var(--color-text-faint)" title="Verified pieces buffered ahead plus partially downloaded in-flight blocks inside the sliding window">
-                    Peers ${peersCount} (${seedsCount} seeds) · Buf ${formatSize(winBytes)} / ${formatSize(winCap)}${(job.status === 'streaming' && (bufAhead > 0 || inFlight > 0)) ? ` (${formatSize(bufAhead)} ready · ${formatSize(inFlight)} in-flight)` : ''}
+                  <div class="torrent-meta-mono" style="font-size:11px;color:var(--color-text-faint)">
+                    ${isTempMode
+                      ? `Peers ${peersCount} (${seedsCount} seeds) · ${job.status === 'uploading_temp' ? 'Uploading staged file' : 'Full rarest-first temp staging'}`
+                      : `Peers ${peersCount} (${seedsCount} seeds) · Buf ${formatSize(winBytes)} / ${formatSize(winCap)}${(job.status === 'streaming' && (bufAhead > 0 || inFlight > 0)) ? ` (${formatSize(bufAhead)} ready · ${formatSize(inFlight)} in-flight)` : ''}`}
                   </div>
                 </div>
 
@@ -10047,6 +10287,9 @@ function renderTorrentsView(isSilentRefresh = false) {
                   ${canPause ? `<button class="btn btn-secondary btn-sm" style="padding:4px 9px;font-size:11px" onclick="torrentAction('${escAttr(job.id)}','pause')" title="Pause torrent download"><svg data-lucide="pause" width="13" height="13"></svg> Pause</button>` : ''}
                   ${canResume ? `<button class="btn btn-primary btn-sm" style="padding:4px 9px;font-size:11px" onclick="torrentAction('${escAttr(job.id)}','resume')" title="Resume torrent download"><svg data-lucide="play" width="13" height="13"></svg> Resume</button>` : ''}
                   ${canRetry ? `<button class="btn btn-primary btn-sm" style="padding:4px 9px;font-size:11px" onclick="torrentAction('${escAttr(job.id)}','retry')" title="Retry torrent download"><svg data-lucide="rotate-cw" width="13" height="13"></svg> Retry</button>` : ''}
+                  <button class="btn ${isDiagOpen ? 'btn-secondary' : 'btn-ghost'} btn-sm" style="padding:4px 8px;font-size:11px" onclick="toggleTorrentDiagnostics('${escAttr(job.id)}')" title="Inspect live TCP/uTP peers, NAT status, and bottleneck diagnostics">
+                    <svg data-lucide="activity" width="13" height="13"></svg> Diagnostics
+                  </button>
                   <button class="btn btn-ghost btn-sm" style="padding:4px 8px;font-size:11px" onclick="toggleTorrentExpand('${escAttr(job.id)}')" title="${isExpanded ? 'Hide files in torrent' : 'Show files in torrent'}">
                     <svg data-lucide="${isExpanded ? 'chevron-up' : 'chevron-down'}" width="13" height="13"></svg> Files
                   </button>
@@ -10058,6 +10301,7 @@ function renderTorrentsView(isSilentRefresh = false) {
                   </button>
                 </div>
               </div>
+              ${diagDrawer}
               ${filesDrawer}
             </div>
           `;
@@ -10069,7 +10313,7 @@ function renderTorrentsView(isSilentRefresh = false) {
          <p style="font-size:var(--text-xs);color:var(--color-text-muted);max-width:54ch;line-height:1.55">
            ${_torrentJobs.length
              ? 'Switch filters above to view other torrent transfers.'
-             : 'Add a magnet link or .torrent file to monitor download progress, speeds, size, peers, ETA, and pause/resume/cancel controls while streaming straight to Google Drive, FileJump, or your Local SMB NAS.'}
+             : 'Add a magnet link or .torrent file to stream straight to Google Drive, FileJump, or Local SMB NAS — or choose Temp-Disk Staging mode for full rarest-first desktop speed.'}
          </p>
          ${!_torrentJobs.length ? `<button class="btn btn-primary btn-sm" style="margin-top:var(--space-2)" onclick="openAddTorrentModal()"><svg data-lucide="plus" width="14" height="14"></svg> Add Torrent</button>` : ''}
        </div>`;
@@ -10096,6 +10340,8 @@ function renderTorrentsView(isSilentRefresh = false) {
             VPN: ${_torrentWireguard.enabled ? escHtml(_torrentWireguard.active_profile_name || 'On') : 'Off'}
           </span>
           <span aria-hidden="true">·</span>
+          <span style="cursor:pointer" onclick="setSettingsTab('torrents');showView('settings')" title="Active peer transport & listen port (click to configure in Settings)">${escHtml(transportLabel)} · :${Number((_torrentSettings && _torrentSettings.listen_port) || 51413)}</span>
+          <span aria-hidden="true">·</span>
           <span title="Concurrent active torrent slots (configure in Settings → Torrents)">Active ${counts.active}/${maxActiveTorrents}</span>
           <span aria-hidden="true">·</span>
           <span title="Total swarm download speed">DL ↓ ${formatTorrentRate(totalDownRate)}</span>
@@ -10105,7 +10351,7 @@ function renderTorrentsView(isSilentRefresh = false) {
           <span aria-hidden="true">·</span>
           <span>Peers ${totalPeers}</span>
           <span aria-hidden="true">·</span>
-          <span title="${formatSize(activeBufferedAhead)} ready ahead · ${formatSize(activeInFlight)} in-flight downloading">Buffer ${formatSize(activeWindowBytes)} / ${windowCapMb} MiB per torrent${(activeBufferedAhead > 0 || activeInFlight > 0) ? ` (${formatSize(activeBufferedAhead)} ready · ${formatSize(activeInFlight)} in-flight)` : ''}</span>
+          <span title="${formatSize(activeBufferedAhead)} ready ahead · ${formatSize(activeInFlight)} in-flight downloading">Buffer ${formatSize(activeWindowBytes)} / ${windowCapMb} MiB${(activeBufferedAhead > 0 || activeInFlight > 0) ? ` (${formatSize(activeBufferedAhead)} ready · ${formatSize(activeInFlight)} in-flight)` : ''}</span>
         </div>
       </div>
       ${rowsHtml}
@@ -10156,6 +10402,7 @@ function openAddTorrentModal() {
     folderItems: [],
     folderLoading: false,
     conflictAction: _torrentSettings.default_conflict_action || 'keep_both',
+    transferMode: _torrentSettings.default_transfer_mode || 'streaming',
     inspected: null,
     selectedIndices: new Set(),
     busy: false,
@@ -10389,6 +10636,7 @@ async function torrentModalSubmit() {
       const fd = new FormData();
       fd.append('file', st.torrentFile, st.torrentFile.name);
       fd.append('destination', JSON.stringify(destination));
+      fd.append('transfer_mode', st.transferMode || 'streaming');
       if (files.length) fd.append('selected_indices', JSON.stringify(Array.from(st.selectedIndices)));
       const res = await fetch(`${API}/api/torrents`, {
         method: 'POST',
@@ -10403,14 +10651,16 @@ async function torrentModalSubmit() {
         json: {
           magnet_uri: st.magnetUri,
           destination,
+          transfer_mode: st.transferMode || 'streaming',
           selected_indices: files.length ? Array.from(st.selectedIndices) : null,
         },
       });
     }
     const targetLabel = getTorrentProviderLabel(st.provider);
+    const queuedVerb = st.transferMode === 'temp_disk' ? 'temp-disk staging & upload' : 'streaming';
     _torrentModalState = null;
     closeModal();
-    toast(`Torrent queued for streaming to ${targetLabel}`, 'success');
+    toast(`Torrent queued for ${queuedVerb} to ${targetLabel}`, 'success');
     if (_view !== 'torrents') setView('torrents');
     await refreshTorrents(true);
   } catch (e) {
@@ -10420,12 +10670,21 @@ async function torrentModalSubmit() {
   }
 }
 
+function torrentModalSetTransferMode(mode) {
+  if (!_torrentModalState) return;
+  _torrentModalState.transferMode = mode === 'temp_disk' ? 'temp_disk' : 'streaming';
+  renderAddTorrentModal();
+}
+
 function renderAddTorrentModal() {
   const st = _torrentModalState;
   if (!st) return;
   const accounts = getTorrentProviderAccounts(st.provider);
   const folderPath = st.folderStack.length > 1 ? '/' + st.folderStack.slice(1).map(s => s.name).join('/') : '/';
   const providerLabel = getTorrentProviderLabel(st.provider);
+  const isTempMode = st.transferMode === 'temp_disk';
+  const scratchInfo = _torrentScratchDisk || _torrentSettings.scratch_disk || null;
+  const scratchFree = Number(scratchInfo?.free_bytes || 0);
 
   if (st.step === 1) {
     showModal(`
@@ -10459,7 +10718,7 @@ function renderAddTorrentModal() {
               ${st.torrentFile ? escHtml(st.torrentFile.name) : 'Drop a .torrent file here or click to browse'}
             </div>
             <div style="font-size:11px;color:var(--color-text-muted);margin-top:4px">
-              ${st.torrentFile ? `${formatSize(st.torrentFile.size)} · Click to choose a different file or press Inspect &amp; Continue` : 'Only metadata is inspected — media files stream straight to your selected storage'}
+              ${st.torrentFile ? `${formatSize(st.torrentFile.size)} · Click to choose a different file or press Inspect &amp; Continue` : 'Only metadata is inspected — choose Streaming or Temp-Disk Staging below'}
             </div>
           </label>
         `}
@@ -10495,7 +10754,20 @@ function renderAddTorrentModal() {
                         <span style="display:flex;align-items:center;gap:8px;min-width:0"><svg data-lucide="folder" width="14" height="14" style="color:var(--color-primary);flex-shrink:0"></svg><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(f.name)}</span></span>
                         <svg data-lucide="chevron-right" width="14" height="14" style="color:var(--color-text-faint);flex-shrink:0"></svg>
                       </div>`).join('')
-                  : `<div style="padding:12px;font-size:12px;color:var(--color-text-faint)">No subfolders here — files will stream directly into ${escHtml(folderPath)}</div>`)}
+                  : `<div style="padding:12px;font-size:12px;color:var(--color-text-faint)">No subfolders here — files will save directly into ${escHtml(folderPath)}</div>`)}
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">Transfer Mode</label>
+          <div class="torrent-filter-bar" style="align-self:flex-start">
+            <button type="button" class="torrent-filter-btn ${!isTempMode?'active':''}" onclick="torrentModalSetTransferMode('streaming')">Streaming (Bounded Buffer)</button>
+            <button type="button" class="torrent-filter-btn ${isTempMode?'active':''}" onclick="torrentModalSetTransferMode('temp_disk')">Temp-Disk Staging (Max Speed)</button>
+          </div>
+          <div style="font-size:11px;color:var(--color-text-muted);margin-top:5px;line-height:1.45">
+            ${isTempMode
+              ? `Downloads each file at unrestricted rarest-first swarm speed to temporary scratch storage, then uploads to ${escHtml(providerLabel)} and auto-deletes.${scratchFree > 0 ? ` <span class="torrent-meta-mono" style="color:var(--color-text)">Scratch free: ${formatSize(scratchFree)}</span>` : ''}`
+              : `Zero-disk stream: peak scratch stays within ${Number(_torrentSettings.window_mb || 128)} MiB and releases immediately after writing to ${escHtml(providerLabel)}.`}
           </div>
         </div>
 
@@ -10506,10 +10778,6 @@ function renderAddTorrentModal() {
             <option value="skip" ${st.conflictAction==='skip'?'selected':''}>Skip Existing</option>
             <option value="replace" ${st.conflictAction==='replace'?'selected':''}>Replace Existing</option>
           </select>
-        </div>
-
-        <div style="font-size:11px;color:var(--color-text-muted);line-height:1.45">
-          Zero-disk stream: peak container scratch stays within ${Number(_torrentSettings.window_mb || 24)} MiB and releases immediately after writing to ${escHtml(providerLabel)}. Peer traffic uses the container's network connection.
         </div>
 
         <div id="tor-modal-error" style="font-size:var(--text-xs);color:var(--color-error);display:${st.error ? 'block' : 'none'}">${escHtml(st.error || '')}</div>
@@ -10527,6 +10795,8 @@ function renderAddTorrentModal() {
   const info = st.inspected || {};
   const files = info.files || [];
   const selectedBytes = files.filter(f => st.selectedIndices.has(Number(f.index))).reduce((a, f) => a + Number(f.size || 0), 0);
+  const largestSelectedBytes = files.filter(f => st.selectedIndices.has(Number(f.index))).reduce((m, f) => Math.max(m, Number(f.size || 0)), 0);
+  const lowScratchWarn = isTempMode && scratchFree > 0 && largestSelectedBytes > (scratchFree * 0.85);
 
   showModal(`
     <div class="modal-header">
@@ -10543,9 +10813,19 @@ function renderAddTorrentModal() {
           <span aria-hidden="true">·</span>
           <span>${escHtml(folderPath)}</span>
           <span aria-hidden="true">·</span>
+          <span>${isTempMode ? 'Temp-Disk Staging' : 'Streaming'}</span>
+          <span aria-hidden="true">·</span>
           <span>${escHtml((info.info_hash || '').slice(0, 16))}</span>
         </div>
       </div>
+
+      ${lowScratchWarn ? `
+        <div class="torrent-diag-hint" style="border-color:var(--color-warning)">
+          <span style="font-weight:600;color:var(--color-warning)">Tight Temp Space</span>
+          <span aria-hidden="true" style="color:var(--color-text-faint)"> · </span>
+          <span style="color:var(--color-text-muted)">Largest selected file is <strong style="color:var(--color-text)">${formatSize(largestSelectedBytes)}</strong> while temp scratch has <strong style="color:var(--color-text)">${formatSize(scratchFree)}</strong> free. Consider switching to Streaming mode or mounting a larger scratch folder.</span>
+        </div>
+      ` : ''}
 
       ${files.length ? `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);font-size:12px">
@@ -10569,7 +10849,7 @@ function renderAddTorrentModal() {
         </div>
       ` : `
         <div style="padding:var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-md);background:var(--color-surface-2);font-size:var(--text-xs);color:var(--color-text-muted);line-height:1.55">
-          Magnet link validated (<code style="font-family:var(--font-mono)">${escHtml((info.info_hash || '').slice(0, 20))}</code>). SageDrive will connect to peers via DHT/trackers to resolve the file list automatically, then stream every file sequentially straight to <strong style="color:var(--color-text)">${escHtml(providerLabel)} · ${escHtml(st.accountName)} (${escHtml(folderPath)})</strong>.
+          Magnet link validated (<code style="font-family:var(--font-mono)">${escHtml((info.info_hash || '').slice(0, 20))}</code>). SageDrive will connect to peers via DHT/trackers to resolve the file list automatically, then ${isTempMode ? 'download each file at full speed to temp scratch before uploading to' : 'stream every file sequentially straight to'} <strong style="color:var(--color-text)">${escHtml(providerLabel)} · ${escHtml(st.accountName)} (${escHtml(folderPath)})</strong>.
         </div>
       `}
 
@@ -10578,7 +10858,7 @@ function renderAddTorrentModal() {
     <div class="modal-footer">
       <button class="btn btn-secondary" onclick="_torrentModalState.step=1;_torrentModalState.error='';renderAddTorrentModal()">Back</button>
       <button class="btn btn-primary" onclick="torrentModalSubmit()" ${st.busy ? 'disabled' : ''}>
-        ${st.busy ? 'Starting...' : `Start Streaming to ${escHtml(providerLabel)}`}
+        ${st.busy ? 'Starting...' : (isTempMode ? `Start Temp-Disk Download → ${escHtml(providerLabel)}` : `Start Streaming to ${escHtml(providerLabel)}`)}
       </button>
     </div>
   `, 'max-width:620px;width:95vw');

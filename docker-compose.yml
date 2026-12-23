@@ -6,19 +6,25 @@ services:
     container_name: sagedrive
     entrypoint: ["/bin/bash", "/app/entrypoint.sh"]
     restart: unless-stopped
+    # TIP (Home Server / NAS on Linux): For automatic router UPnP/NAT-PMP and maximum incoming
+    # torrent peers, uncomment `network_mode: host` and comment out the `ports:` block below.
+    # network_mode: host
     ports:
       - "8080:8080"
       - "445:445"
-      - "6881:6881/tcp"
-      - "6881:6881/udp"
+      - "51413:51413/tcp"
+      - "51413:51413/udp"
     environment:
       - DATA_DIR=/app/data
+      - TORRENT_SCRATCH_DIR=/tmp/sagedrive_torrents
       - SECRET_KEY=${SECRET_KEY}
       - ADMIN_USER=${ADMIN_USER:-admin}
       - ADMIN_PASS=${ADMIN_PASS}
       - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-24}
     volumes:
       - sagedrive-data:/app/data
+      # Optional: bind-mount a fast SSD/NVMe folder on your NAS for Temp-Disk Staging mode:
+      # - /path/to/fast-temp:/tmp/sagedrive_torrents
       - ./backend/auth.py:/app/auth.py:ro
       - ./backend/smb_manager.py:/app/smb_manager.py:ro
       - ./backend/gdrive_manager.py:/app/gdrive_manager.py:ro
@@ -39,7 +45,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 1G
+          memory: 2G
 
 volumes:
   sagedrive-data:

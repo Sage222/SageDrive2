@@ -40,5 +40,5 @@ COPY smb.conf /etc/samba/smb.conf
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-EXPOSE 8080 445 6881 6881/udp
+EXPOSE 8080 445 51413 51413/udp 6881 6881/udp
 ENTRYPOINT ["/bin/bash", "/app/entrypoint.sh"]

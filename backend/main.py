@@ -4545,10 +4545,18 @@ def list_torrents():
         "jobs": mgr.list_jobs(),
         "settings": settings,
         "wireguard": mgr.get_wireguard_state(),
+        "scratch_disk": settings.get("scratch_disk") or mgr.get_scratch_disk_info(),
+        "nat_status": settings.get("nat_status") or {},
         "engine_available": settings.get("engine_available", False),
         "engine_version": settings.get("engine_version", ""),
         "engine_source": settings.get("engine_source", ""),
     })
+
+
+@app.get("/api/torrents/diagnostics")
+@auth.require_auth
+def get_torrent_session_diagnostics():
+    return jsonify(_get_torrent_mgr().get_session_diagnostics())
 
 
 @app.get("/api/torrents/settings")
@@ -4715,6 +4723,7 @@ def create_torrent_job():
         magnet_uri = None
         destination = {}
         selected_indices = None
+        transfer_mode = None
 
         if request.content_type and "multipart/form-data" in request.content_type.lower():
             if "file" in request.files:
@@ -4729,17 +4738,20 @@ def create_torrent_job():
             sel_raw = request.form.get("selected_indices")
             if sel_raw:
                 selected_indices = json.loads(sel_raw)
+            transfer_mode = request.form.get("transfer_mode") or None
         else:
             body = request.get_json(force=True) or {}
             magnet_uri = body.get("magnet_uri") or None
             destination = body.get("destination") or {}
             selected_indices = body.get("selected_indices")
+            transfer_mode = body.get("transfer_mode") or None
 
         job = _get_torrent_mgr().create_job(
             destination=destination,
             magnet_uri=magnet_uri,
             torrent_bytes=torrent_bytes,
             selected_indices=selected_indices,
+            transfer_mode=transfer_mode,
             created_by=uname,
         )
         return jsonify(job), 201
@@ -4754,6 +4766,29 @@ def get_torrent_job(job_id):
     if not job:
         return jsonify({"error": "Torrent job not found"}), 404
     return jsonify(job)
+
+
+@app.get("/api/torrents/<job_id>/diagnostics")
+@auth.require_auth
+def get_torrent_job_diagnostics(job_id):
+    try:
+        return jsonify(_get_torrent_mgr().get_job_diagnostics(job_id))
+    except KeyError:
+        return jsonify({"error": "Torrent job not found"}), 404
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.post("/api/torrents/<job_id>/reannounce")
+@auth.require_admin
+def reannounce_torrent_job(job_id):
+    uname = (getattr(request, "user", None) or {}).get("username", "admin")
+    try:
+        return jsonify(_get_torrent_mgr().reannounce_job(job_id, user=uname))
+    except KeyError:
+        return jsonify({"error": "Torrent job not found"}), 404
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
 
 
 @app.post("/api/torrents/<job_id>/pause")

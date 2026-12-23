@@ -1379,6 +1379,7 @@ class TorrentManager:
         self._settings = dict(DEFAULT_SETTINGS)
         self._session = None
         self._active_streamers = {}  # job_id -> _ActiveJobStreamer
+        self._active_handles = {}    # job_id -> libtorrent.torrent_handle (available immediately including metadata fetch)
         self._active_job_ids = set()
         self._wake_event = threading.Event()
         self._worker_started = False
@@ -3291,7 +3292,7 @@ class TorrentManager:
                 raise KeyError("Torrent job not found")
             job_snap = json.loads(json.dumps(job))
             streamer = self._active_streamers.get(job_id)
-            handle = streamer.handle if streamer is not None else None
+            handle = streamer.handle if streamer is not None else self._active_handles.get(job_id)
 
         peer_info = _summarize_peer_info(handle, include_top_peers=True) if handle is not None else {
             "tcp_peers": 0,
@@ -3385,7 +3386,7 @@ class TorrentManager:
                 "title": f"Most peers are on uTP ({utp_peers}/{peers_tot})",
                 "detail": "uTP congestion control often throttles inside Docker NAT. Disable uTP in Settings → Torrents to force TCP-only.",
             })
-        if handle is not None and peers_tot >= 8 and inc_peers == 0 and not session_diag["wg_enabled"]:
+        if handle is not None and peers_tot >= 8 and inc_peers == 0 and dl_rate < 800 * 1024 and not session_diag["wg_enabled"]:
             hints.append({
                 "severity": "warn",
                 "title": "No incoming peer connections (firewalled)",
@@ -3434,7 +3435,7 @@ class TorrentManager:
             if not job:
                 raise KeyError("Torrent job not found")
             streamer = self._active_streamers.get(job_id)
-            handle = streamer.handle if streamer is not None else None
+            handle = streamer.handle if streamer is not None else self._active_handles.get(job_id)
             job_name = job.get("name") or job_id
         if handle is None:
             return {"ok": False, "message": "Torrent is not actively downloading right now."}
@@ -3502,6 +3503,7 @@ class TorrentManager:
         finally:
             with self._lock:
                 self._active_job_ids.discard(job_id)
+                self._active_handles.pop(job_id, None)
                 streamer = self._active_streamers.pop(job_id, None)
                 if streamer is not None:
                     streamer.request_stop()
@@ -3547,10 +3549,14 @@ class TorrentManager:
             try:
                 tflags = getattr(lt, "torrent_flags", None)
                 if tflags is not None:
-                    # Clear auto_managed so libtorrent queue slots never pause or throttle active jobs
+                    # CRITICAL: libtorrent defaults add_torrent_params.flags to (paused | auto_managed | ...).
+                    # Clearing auto_managed without ALSO clearing paused leaves the torrent permanently paused!
                     auto_flag = getattr(tflags, "auto_managed", None)
                     if auto_flag is not None:
                         atp.flags &= ~auto_flag
+                    paused_flag = getattr(tflags, "paused", None)
+                    if paused_flag is not None:
+                        atp.flags &= ~paused_flag
                     if not self._settings.get("enable_pex", True):
                         disable_pex = getattr(tflags, "disable_pex", None)
                         if disable_pex is not None:
@@ -3559,6 +3565,23 @@ class TorrentManager:
                 pass
 
             handle = ses.add_torrent(atp)
+            with self._lock:
+                self._active_handles[job_id] = handle
+            try:
+                tflags = getattr(lt, "torrent_flags", None)
+                if tflags is not None and hasattr(handle, "unset_flags"):
+                    auto_flag = getattr(tflags, "auto_managed", None)
+                    paused_flag = getattr(tflags, "paused", None)
+                    if auto_flag is not None:
+                        handle.unset_flags(auto_flag)
+                    if paused_flag is not None:
+                        handle.unset_flags(paused_flag)
+            except Exception:
+                pass
+            try:
+                handle.resume()
+            except Exception:
+                pass
             try:
                 max_conn_per = min(200, max(80, int(self._settings.get("max_connections") or 300)))
                 max_up_per = max(8, int(self._settings.get("max_uploads") or 12))
@@ -3775,6 +3798,7 @@ class TorrentManager:
                 streamer.request_stop()
             preserve_temp = False
             with self._lock:
+                self._active_handles.pop(job_id, None)
                 self._active_streamers.pop(job_id, None)
                 j_end = self._get_job_ref(job_id)
                 if (

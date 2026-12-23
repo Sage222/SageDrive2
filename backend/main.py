@@ -4559,6 +4559,28 @@ def get_torrent_session_diagnostics():
     return jsonify(_get_torrent_mgr().get_session_diagnostics())
 
 
+@app.get("/api/torrents/scratch")
+@auth.require_auth
+def get_torrent_scratch_breakdown():
+    return jsonify(_get_torrent_mgr().get_scratch_breakdown())
+
+
+@app.post("/api/torrents/scratch/clean")
+@auth.require_admin
+def clean_torrent_scratch():
+    body = request.get_json(silent=True) or {}
+    uname = (getattr(request, "user", None) or {}).get("username", "admin")
+    mode = str(body.get("mode") or "unused").strip().lower()
+    folder = body.get("folder")
+    try:
+        res = _get_torrent_mgr().clean_scratch(mode=mode, folder=folder, user=uname)
+        return jsonify(res)
+    except ValueError as ve:
+        return jsonify({"ok": False, "error": str(ve)}), 400
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.get("/api/torrents/settings")
 @auth.require_auth
 def get_torrent_settings():

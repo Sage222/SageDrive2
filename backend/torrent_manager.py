@@ -668,11 +668,11 @@ class _TorrentSequentialReader:
             self._fd = os.open(str(self._backing_path), os.O_RDWR)
         return self._fd
 
-    def read(self, size: int = 262144) -> bytes:
+    def read(self, size: int = 524288) -> bytes:
         if self._closed or self._pos >= self._file_size:
             return b""
         if size is None or size <= 0:
-            size = 262144
+            size = 524288
         want = min(int(size), self._file_size - self._pos)
         if want <= 0:
             return b""
@@ -695,7 +695,8 @@ class _TorrentSequentialReader:
             _punch_hole_fd(self._fd, self._punched_up_to, safe_boundary - self._punched_up_to)
             self._punched_up_to = safe_boundary
 
-        self._streamer.on_bytes_streamed(self._file_idx, self._pos, len(chunk), force_stats=False)
+        is_eof = self._pos >= self._file_size
+        self._streamer.on_bytes_streamed(self._file_idx, self._pos, len(chunk), force_stats=is_eof)
         return chunk
 
     def close(self):
@@ -713,11 +714,11 @@ class _TorrentSequentialReader:
             self._fd = None
 
 
-class _LocalFileUploadReader(io.RawIOBase):
+class _LocalFileUploadReader:
     """
-    Sequential file-like reader for Temp-Disk Staging Phase 2 uploads (FileJump),
-    streaming from an already-completed local file at full line speed while reporting
-    live upload progress and honoring pause/cancel aborts.
+    Sequential non-seekable reader for Temp-Disk Staging Phase 2 uploads (FileJump),
+    streaming 512 KiB chunks directly from an already-completed local file at full line
+    speed with constant < 2 MiB RAM while reporting live upload progress and honoring aborts.
     """
 
     def __init__(self, streamer, file_idx: int, file_size: int, backing_path: Path):
@@ -732,17 +733,14 @@ class _LocalFileUploadReader(io.RawIOBase):
     def __len__(self):
         return self._file_size
 
-    def readable(self):
-        return True
-
-    def read(self, size=-1):
+    def read(self, size: int = 524288) -> bytes:
         if self._closed or self._pos >= self._file_size:
             return b""
         self._streamer._check_abort()
         if self._fd is None:
             self._fd = os.open(str(self._backing_path), os.O_RDONLY)
         rem = self._file_size - self._pos
-        want = rem if (size is None or size < 0) else min(int(size), rem)
+        want = rem if (size is None or size <= 0) else min(int(size), rem)
         want = min(want, 2 * 1024 * 1024)
         if want <= 0:
             return b""
@@ -750,7 +748,8 @@ class _LocalFileUploadReader(io.RawIOBase):
         if not chunk:
             return b""
         self._pos += len(chunk)
-        self._streamer.on_temp_bytes_uploaded(self._file_idx, self._pos, len(chunk), force_stats=False)
+        is_eof = self._pos >= self._file_size
+        self._streamer.on_temp_bytes_uploaded(self._file_idx, self._pos, len(chunk), force_stats=is_eof)
         return chunk
 
     def close(self):
@@ -766,9 +765,12 @@ class _LocalFileUploadReader(io.RawIOBase):
 def _summarize_peer_info(handle, include_top_peers: bool = False):
     """
     Inspect live libtorrent peer telemetry (TCP vs uTP, incoming vs outgoing,
-    unchoked downloading vs choked) with safe compatibility across libtorrent 1.2 & 2.0.
+    unchoked downloading vs choked) counting only established connected peers
+    so ratios strictly match `num_peers` across libtorrent 1.2 & 2.0.
     """
     summary = {
+        "connected_peers": 0,
+        "connecting_peers": 0,
         "tcp_peers": 0,
         "utp_peers": 0,
         "tcp_down_rate": 0,
@@ -791,6 +793,15 @@ def _summarize_peer_info(handle, include_top_peers: bool = False):
     for p in peers:
         try:
             flags = int(getattr(p, "flags", 0) or 0)
+            # Exclude half-open connecting/handshaking sockets from established peer metrics
+            # libtorrent peer_info flags: 0x0010 handshake, 0x0040 connecting
+            handshake_flag = int(getattr(p, "handshake", 0x0010) or 0x0010)
+            connecting_flag = int(getattr(p, "connecting", 0x0040) or 0x0040)
+            if flags & (handshake_flag | connecting_flag):
+                summary["connecting_peers"] += 1
+                continue
+
+            summary["connected_peers"] += 1
             down_speed = int(getattr(p, "payload_down_speed", 0) or getattr(p, "down_speed", 0) or 0)
             up_speed = int(getattr(p, "payload_up_speed", 0) or getattr(p, "up_speed", 0) or 0)
             # libtorrent peer_info flags:
@@ -1262,6 +1273,13 @@ class _ActiveJobStreamer:
         if piece_idx != self._active_window_start or file_last_piece != self._file_last_piece:
             self.set_window(piece_idx, file_last_piece, force=False)
 
+        # Fast path: when piece is already verified in buffer, return immediately without
+        # triggering libtorrent's expensive get_download_queue() IPC round-trip.
+        if self.handle.have_piece(piece_idx):
+            if (time.time() - self._last_stat_ts) >= 0.6:
+                self.refresh_stats(piece_idx, file_last_piece, force=False)
+            return readable_in_piece
+
         last_prog_ts = time.time()
         last_prog_bytes = self._piece_in_flight_bytes(piece_idx)
         while not self.handle.have_piece(piece_idx):
@@ -1304,6 +1322,8 @@ class _ActiveJobStreamer:
         need_end_p = min(last_p, (f_off + min(f_sz, target_bytes) - 1) // self.piece_length)
         self.set_window(first_p, last_p, force=True)
         for p in range(first_p, need_end_p + 1):
+            if self.handle.have_piece(p):
+                continue
             last_prog_ts = time.time()
             last_prog_bytes = self._piece_in_flight_bytes(p)
             while not self.handle.have_piece(p):
@@ -1336,8 +1356,10 @@ class _ActiveJobStreamer:
         if d > 0:
             self._up_samples.append((now, d))
             self._last_up_event_ts = now
+        should_sync = force_stats or (now - self._last_stat_ts) >= 0.45
+        if should_sync:
             self._compute_smoothed_upload_rate(now)
-        self.manager._update_file_progress(self.job_id, file_idx, uploaded_bytes)
+            self.manager._update_file_progress(self.job_id, file_idx, uploaded_bytes)
         try:
             finfo = self.tinfo.files()
             abs_pos = int(finfo.file_offset(file_idx)) + int(uploaded_bytes)
@@ -1345,7 +1367,8 @@ class _ActiveJobStreamer:
             _, last_piece = self.file_piece_bounds(file_idx)
             if cur_piece != self._active_window_start:
                 self.set_window(cur_piece, last_piece, force=False)
-            self.refresh_stats(cur_piece, last_piece, force=force_stats)
+            if should_sync:
+                self.refresh_stats(cur_piece, last_piece, force=force_stats)
         except Exception:
             pass
 
@@ -1355,11 +1378,10 @@ class _ActiveJobStreamer:
         if d > 0:
             self._up_samples.append((now, d))
             self._last_up_event_ts = now
-            self._compute_smoothed_upload_rate(now)
-        self.manager._update_file_progress(self.job_id, file_idx, uploaded_bytes)
-        if force_stats or (now - self._last_stat_ts) >= 0.6:
+        if force_stats or (now - self._last_stat_ts) >= 0.45:
             self._last_stat_ts = now
             up_rate = self._compute_smoothed_upload_rate(now)
+            self.manager._update_file_progress(self.job_id, file_idx, uploaded_bytes)
             self.manager._update_live_stats(
                 self.job_id,
                 download_rate=0,
@@ -1438,6 +1460,51 @@ class TorrentManager:
             pass
 
     @staticmethod
+    def _measure_path_usage(target: Path):
+        """
+        Compute actual block-allocated disk usage (st_blocks * 512) and logical size.
+        Using st_blocks avoids misreporting Linux sparse hole-punched streaming files.
+        """
+        allocated = 0
+        logical = 0
+        file_count = 0
+        latest_mtime = 0.0
+        try:
+            st_root = target.lstat()
+            latest_mtime = float(st_root.st_mtime or 0.0)
+            if not target.is_dir():
+                blocks = getattr(st_root, "st_blocks", None)
+                alloc = int(blocks * 512) if blocks is not None else int(st_root.st_size)
+                return alloc, int(st_root.st_size), 1, latest_mtime
+        except Exception:
+            return 0, 0, 0, 0.0
+
+        stack = [target]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(str(cur)) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                            else:
+                                st = entry.stat(follow_symlinks=False)
+                                blocks = getattr(st, "st_blocks", None)
+                                alloc = int(blocks * 512) if blocks is not None else int(st.st_size)
+                                allocated += alloc
+                                logical += int(st.st_size)
+                                file_count += 1
+                                mt = float(st.st_mtime or 0.0)
+                                if mt > latest_mtime:
+                                    latest_mtime = mt
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        return allocated, logical, file_count, latest_mtime
+
+    @staticmethod
     def get_scratch_disk_info():
         try:
             SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1455,6 +1522,171 @@ class TorrentManager:
                 "used_bytes": 0,
                 "free_bytes": 0,
             }
+
+    def get_scratch_breakdown(self):
+        """Return container temp path, filesystem usage, and itemized per-folder scratch breakdown."""
+        disk = self.get_scratch_disk_info()
+        with self._lock:
+            jobs_by_id = {j.get("id"): dict(j) for j in self._jobs}
+            active_ids = set(self._active_job_ids) | set(self._active_handles.keys()) | set(self._active_streamers.keys())
+
+        entries = []
+        total_alloc = 0
+        total_logical = 0
+        reclaimable_unused = 0
+        reclaimable_all_inactive = 0
+        active_count = 0
+        paused_count = 0
+        orphaned_count = 0
+
+        try:
+            SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+            children = list(SCRATCH_ROOT.iterdir())
+        except Exception:
+            children = []
+
+        active_statuses = {"streaming", "fetching_metadata", "downloading_temp", "uploading_temp"}
+        for child in children:
+            folder_name = child.name
+            alloc, logical, fcount, mtime = self._measure_path_usage(child)
+            job = jobs_by_id.get(folder_name)
+            is_active = (folder_name in active_ids) or (job is not None and job.get("status") in active_statuses)
+            is_paused = (not is_active) and (job is not None and job.get("status") in ("paused", "queued"))
+            if is_active:
+                state = "active"
+                active_count += 1
+            elif is_paused:
+                state = "paused"
+                paused_count += 1
+                reclaimable_all_inactive += alloc
+            else:
+                state = "orphaned"
+                orphaned_count += 1
+                reclaimable_unused += alloc
+                reclaimable_all_inactive += alloc
+
+            total_alloc += alloc
+            total_logical += logical
+            mod_iso = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat() if mtime > 0 else ""
+            entries.append({
+                "folder": folder_name,
+                "job_id": folder_name if job is not None else "",
+                "job_name": (job.get("name") or folder_name) if job is not None else f"Orphaned ({folder_name})",
+                "job_status": job.get("status", "") if job is not None else "orphaned",
+                "transfer_mode": job.get("transfer_mode", "") if job is not None else "",
+                "state": state,
+                "allocated_bytes": alloc,
+                "logical_bytes": logical,
+                "file_count": fcount,
+                "modified_at": mod_iso,
+                "deletable": not is_active,
+            })
+
+        state_order = {"orphaned": 0, "paused": 1, "active": 2}
+        entries.sort(key=lambda e: (state_order.get(e["state"], 9), -e["allocated_bytes"]))
+        return {
+            "path": disk["path"],
+            "fs_total_bytes": disk["total_bytes"],
+            "fs_used_bytes": disk["used_bytes"],
+            "fs_free_bytes": disk["free_bytes"],
+            "scratch_allocated_bytes": total_alloc,
+            "scratch_logical_bytes": total_logical,
+            "reclaimable_unused_bytes": reclaimable_unused,
+            "reclaimable_all_inactive_bytes": reclaimable_all_inactive,
+            "active_count": active_count,
+            "paused_count": paused_count,
+            "orphaned_count": orphaned_count,
+            "entries": entries,
+        }
+
+    def clean_scratch(self, mode: str = "unused", folder: str = None, user: str = "admin"):
+        """
+        Safely remove temp scratch folders inside SCRATCH_ROOT:
+        - folder="<name>": delete a single inactive folder
+        - mode="unused": delete orphaned/completed/cancelled/error folders only
+        - mode="all_inactive": delete unused AND paused resumable temp folders
+        Active jobs are strictly protected from deletion.
+        """
+        root_resolved = SCRATCH_ROOT.resolve()
+        snap = self.get_scratch_breakdown()
+        targets = []
+        if folder:
+            clean_name = str(folder).strip()
+            if not clean_name or "/" in clean_name or "\\" in clean_name or clean_name in (".", ".."):
+                raise ValueError("Invalid temp folder name")
+            match = next((e for e in snap["entries"] if e["folder"] == clean_name), None)
+            if not match:
+                return {"ok": True, "removed_count": 0, "reclaimed_bytes": 0, "message": "Temp folder already removed.", "scratch": snap}
+            if not match["deletable"]:
+                raise ValueError("Cannot delete temporary files belonging to an active torrent.")
+            targets = [match]
+        else:
+            clean_mode = (mode or "unused").strip().lower()
+            if clean_mode == "all_inactive":
+                targets = [e for e in snap["entries"] if e["deletable"]]
+            else:
+                targets = [e for e in snap["entries"] if e["deletable"] and e["state"] == "orphaned"]
+
+        removed_count = 0
+        reclaimed_bytes = 0
+        reset_job_ids = []
+
+        for item in targets:
+            fname = item["folder"]
+            # Re-verify job is not active right before deleting
+            with self._lock:
+                if fname in self._active_job_ids or fname in self._active_handles or fname in self._active_streamers:
+                    continue
+                j_ref = self._get_job_ref(fname)
+                if j_ref and j_ref.get("status") in ("streaming", "fetching_metadata", "downloading_temp", "uploading_temp"):
+                    continue
+
+            candidate = (SCRATCH_ROOT / fname).resolve()
+            if candidate.parent != root_resolved:
+                continue
+            try:
+                if candidate.is_dir():
+                    shutil.rmtree(candidate, ignore_errors=False)
+                elif candidate.exists():
+                    candidate.unlink(missing_ok=True)
+                removed_count += 1
+                reclaimed_bytes += int(item.get("allocated_bytes") or 0)
+                if item.get("state") == "paused" and item.get("job_id"):
+                    reset_job_ids.append(item["job_id"])
+            except Exception:
+                continue
+
+        if reset_job_ids:
+            with self._lock:
+                changed = False
+                for jid in reset_job_ids:
+                    j_ref = self._get_job_ref(jid)
+                    if j_ref and j_ref.get("transfer_mode") == "temp_disk":
+                        for f in j_ref.get("files", []):
+                            if f.get("status") != "completed":
+                                f["downloaded_bytes"] = 0
+                        self._recompute_job_totals(j_ref)
+                        j_ref["updated_at"] = _now_iso()
+                        changed = True
+                if changed:
+                    self._save_jobs_unlocked()
+
+        after = self.get_scratch_breakdown()
+        if removed_count > 0:
+            self._log(
+                "Torrent Temp Cleaned",
+                "change",
+                f"Removed {removed_count} temp folder(s), reclaimed {reclaimed_bytes} bytes from {SCRATCH_ROOT}",
+                drive="Torrents",
+                target=str(SCRATCH_ROOT),
+                user=user,
+            )
+        return {
+            "ok": True,
+            "removed_count": removed_count,
+            "reclaimed_bytes": reclaimed_bytes,
+            "scratch": after,
+        }
 
     def set_activity_logger(self, logger_fn):
         self._activity_logger = logger_fn
@@ -3366,7 +3598,9 @@ class TorrentManager:
         # Generate plain-English actionable bottleneck hints from live telemetry
         hints = []
         peers_tot = handle_stats["peers_total"]
+        connected_tot = max(int(peer_info.get("connected_peers") or 0), peers_tot)
         dl_rate = handle_stats["download_rate"]
+        target_up_rate = handle_stats["target_upload_rate"]
         utp_peers = peer_info["utp_peers"]
         tcp_peers = peer_info["tcp_peers"]
         inc_peers = peer_info["incoming_peers"]
@@ -3374,31 +3608,50 @@ class TorrentManager:
         unchoked_peers = peer_info["unchoked_peers"]
         listen_port = session_diag["listen_port"]
 
+        buf_ready = int(job_snap.get("stats", {}).get("buffered_ahead_bytes") or 0)
+        buf_cap = int(job_snap.get("stats", {}).get("window_cap_bytes") or 0)
+        dest_provider = (job_snap.get("destination") or {}).get("provider", "destination")
+        dest_label = {"gdrive": "Google Drive", "filejump": "FileJump", "smb": "Local SMB"}.get(dest_provider, "destination")
+        buffer_saturated = (
+            handle is not None
+            and job_snap.get("transfer_mode", "streaming") == "streaming"
+            and buf_cap > 0
+            and buf_ready >= int(buf_cap * 0.85)
+        )
+        handle_stats["buffer_saturated"] = buffer_saturated
+
         if session_diag["nat_status"].get("listen_error"):
             hints.append({
                 "severity": "error",
                 "title": "Listen port bind error",
                 "detail": session_diag["nat_status"]["listen_error"],
             })
-        if handle is not None and peers_tot >= 10 and utp_peers > tcp_peers and dl_rate < 600 * 1024:
+        if buffer_saturated:
+            up_str = f"{target_up_rate / 1024:.1f} KB/s" if target_up_rate < 1024 * 1024 else f"{target_up_rate / (1024 * 1024):.2f} MB/s"
+            hints.append({
+                "severity": "info",
+                "title": f"Streaming buffer full — waiting on {dest_label} upload ({up_str})",
+                "detail": f"The torrent engine already filled the {buf_cap // (1024 * 1024)} MiB sliding buffer and paused pulling new pieces until {dest_label} absorbs more data. Use Temp-Disk Staging mode if you want the torrent to finish downloading at full swarm speed first.",
+            })
+        if handle is not None and not buffer_saturated and connected_tot >= 10 and utp_peers > tcp_peers and dl_rate < 600 * 1024:
             hints.append({
                 "severity": "warn",
-                "title": f"Most peers are on uTP ({utp_peers}/{peers_tot})",
+                "title": f"Most peers are on uTP ({utp_peers}/{connected_tot})",
                 "detail": "uTP congestion control often throttles inside Docker NAT. Disable uTP in Settings → Torrents to force TCP-only.",
             })
-        if handle is not None and peers_tot >= 8 and inc_peers == 0 and dl_rate < 800 * 1024 and not session_diag["wg_enabled"]:
+        if handle is not None and not buffer_saturated and connected_tot >= 8 and inc_peers == 0 and dl_rate < 800 * 1024 and not session_diag["wg_enabled"]:
             hints.append({
                 "severity": "warn",
                 "title": "No incoming peer connections (firewalled)",
                 "detail": f"Forward TCP/UDP port {listen_port} on your router or run the container with network_mode: host so UPnP/NAT-PMP can reach your router.",
             })
-        if handle is not None and peers_tot >= 10 and unchoked_peers <= 2 and choked_peers >= peers_tot - 2 and dl_rate < 400 * 1024:
+        if handle is not None and not buffer_saturated and connected_tot >= 10 and unchoked_peers <= 2 and choked_peers >= connected_tot - 2 and dl_rate < 400 * 1024:
             hints.append({
                 "severity": "info",
-                "title": f"Swarm peers are mostly choking ({choked_peers}/{peers_tot})",
+                "title": f"Swarm peers are mostly choking ({choked_peers}/{connected_tot})",
                 "detail": "Connected seeders have full upload slots or slow uplinks. Temp-Disk Staging mode exposes 100% of pieces to attract more active seeders.",
             })
-        if handle is not None and job_snap.get("transfer_mode") == "streaming" and dl_rate < 500 * 1024 and peers_tot >= 15 and handle_stats["active_pieces_in_flight"] <= 3:
+        if handle is not None and not buffer_saturated and job_snap.get("transfer_mode") == "streaming" and dl_rate < 500 * 1024 and connected_tot >= 15 and handle_stats["active_pieces_in_flight"] <= 3:
             hints.append({
                 "severity": "info",
                 "title": "Few pieces in-flight inside bounded window",

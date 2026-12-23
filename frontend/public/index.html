@@ -945,6 +945,8 @@ let _torrentExpandedIds = new Set();
 let _torrentDiagExpandedIds = new Set();
 let _torrentDiagCache = new Map();
 let _torrentScratchDisk = null;
+let _torrentScratchBreakdown = null;
+let _torrentScratchBusy = false;
 let _torrentNatStatus = null;
 let _torrentPollTimer = null;
 let _torrentModalState = null;
@@ -7303,6 +7305,10 @@ async function renderSettings() {
   if (_view !== 'settings') return;
   await refreshTorrents(true);
   if (_view !== 'settings') return;
+  if (_settingsTab === 'torrents') {
+    await fetchTorrentScratchBreakdown(false);
+    if (_view !== 'settings') return;
+  }
   try { smbProxyCreds = await apiJSON('/api/smb/proxy-credentials'); } catch(_) {}
   if (_view !== 'settings') return;
 
@@ -8086,6 +8092,117 @@ async function renderSettings() {
           </div>
         </div>
       </div>
+
+      <!-- Temporary Torrent Storage Breakdown & Cleanup -->
+      ${(() => {
+        const sc = _torrentScratchBreakdown || {};
+        const scPath = sc.path || (_torrentSettings.scratch_disk && _torrentSettings.scratch_disk.path) || '/tmp/sagedrive_torrents';
+        const entries = Array.isArray(sc.entries) ? sc.entries : [];
+        const allocBytes = Number(sc.scratch_allocated_bytes || 0);
+        const unusedBytes = Number(sc.reclaimable_unused_bytes || 0);
+        const allInactiveBytes = Number(sc.reclaimable_all_inactive_bytes || 0);
+        const fsTotal = Number(sc.fs_total_bytes || (_torrentSettings.scratch_disk && _torrentSettings.scratch_disk.total_bytes) || 0);
+        const fsFree = Number(sc.fs_free_bytes || (_torrentSettings.scratch_disk && _torrentSettings.scratch_disk.free_bytes) || 0);
+        const fsUsedPct = fsTotal > 0 ? Math.min(100, Math.max(0, Math.round(((fsTotal - fsFree) / fsTotal) * 100))) : 0;
+        const orphanedCnt = Number(sc.orphaned_count || 0);
+        const pausedCnt = Number(sc.paused_count || 0);
+        const activeCnt = Number(sc.active_count || 0);
+        const hasUnused = orphanedCnt > 0;
+        const hasInactive = (orphanedCnt + pausedCnt) > 0;
+        return `
+      <div class="card" id="torrent-scratch-card">
+        <div class="card-header">
+          <div style="display:flex;align-items:center;gap:var(--space-2)">
+            <svg data-lucide="hard-drive" width="16" height="16" style="color:var(--color-primary)"></svg>
+            <span class="card-title">Temporary Torrent Storage</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap">
+            <code style="font-size:11px;font-family:var(--font-mono);color:var(--color-text-muted)">${escHtml(scPath)}</code>
+            <button type="button" class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="copyTextToClipboard('${escAttr(scPath)}', 'Temp storage path copied')" title="Copy container temp path">
+              <svg data-lucide="copy" width="12" height="12"></svg>
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="fetchTorrentScratchBreakdown(true)" ${_torrentScratchBusy ? 'disabled' : ''}>
+              <svg data-lucide="refresh-cw" width="12" height="12"></svg> Refresh
+            </button>
+          </div>
+        </div>
+        <div class="card-body" style="display:flex;flex-direction:column;gap:var(--space-3)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--space-3);flex-wrap:wrap">
+            <div class="torrent-meta-mono" style="font-size:12px;color:var(--color-text-muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>Temp Used <strong style="color:var(--color-text)">${formatSize(allocBytes)}</strong></span>
+              <span aria-hidden="true">·</span>
+              <span>Unused <strong style="color:${unusedBytes > 0 ? 'var(--color-warning)' : 'var(--color-text)'}">${formatSize(unusedBytes)}</strong></span>
+              <span aria-hidden="true">·</span>
+              <span>Disk Free <strong style="color:var(--color-text)">${formatSize(fsFree)}</strong>${fsTotal > 0 ? ` / ${formatSize(fsTotal)} (${fsUsedPct}% used)` : ''}</span>
+              <span aria-hidden="true">·</span>
+              <span>${activeCnt} active · ${pausedCnt} paused · ${orphanedCnt} orphaned</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="cleanTorrentScratch('unused', null)" ${(!_adminMode || _torrentScratchBusy || !hasUnused) ? 'disabled' : ''} title="Remove orphaned or leftover temp folders without touching active or paused torrents">
+                <svg data-lucide="trash-2" width="13" height="13"></svg>
+                ${_torrentScratchBusy ? 'Cleaning...' : `Clean Unused${unusedBytes > 0 ? ` (${formatSize(unusedBytes)})` : ''}`}
+              </button>
+              <button type="button" class="btn btn-ghost btn-sm" style="color:${hasInactive ? 'var(--color-error)' : 'var(--color-text-faint)'}" onclick="cleanTorrentScratch('all_inactive', null)" ${(!_adminMode || _torrentScratchBusy || !hasInactive) ? 'disabled' : ''} title="Remove all orphaned AND paused temp staging folders (active torrents stay protected)">
+                Clean All Inactive${allInactiveBytes > 0 ? ` (${formatSize(allInactiveBytes)})` : ''}
+              </button>
+            </div>
+          </div>
+
+          <div style="height:4px;width:100%;background:var(--color-surface-offset);border-radius:2px;overflow:hidden">
+            <div style="height:100%;width:${fsUsedPct}%;background:${fsUsedPct >= 88 ? 'var(--color-error)' : (fsUsedPct >= 72 ? 'var(--color-warning)' : 'var(--color-primary)')};transition:width 0.2s ease"></div>
+          </div>
+
+          ${entries.length === 0 ? `
+            <div style="font-size:12px;color:var(--color-text-faint);padding:var(--space-2) 0">
+              Temporary storage is clean — 0 B allocated in <code style="font-family:var(--font-mono)">${escHtml(scPath)}</code>.
+            </div>
+          ` : `
+            <div style="overflow-x:auto">
+              <table class="torrent-diag-table">
+                <thead>
+                  <tr>
+                    <th>Folder / Torrent</th>
+                    <th>State</th>
+                    <th style="text-align:right">On-Disk Size</th>
+                    <th style="text-align:right">Files</th>
+                    <th style="text-align:right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${entries.map(ent => {
+                    const stLbl = ent.state === 'active' ? 'Active' : (ent.state === 'paused' ? 'Paused' : 'Orphaned');
+                    const stCol = ent.state === 'active' ? 'var(--color-success)' : (ent.state === 'paused' ? 'var(--color-warning)' : 'var(--color-error)');
+                    const showSparseNote = Number(ent.logical_bytes || 0) > Math.max(10 * 1024 * 1024, Number(ent.allocated_bytes || 0) * 2);
+                    return `
+                      <tr>
+                        <td style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escHtml(ent.job_name || ent.folder)} (${escHtml(ent.folder)})">
+                          <span style="font-family:var(--font-sans);color:var(--color-text)">${escHtml(ent.job_name || ent.folder)}</span>
+                          <span style="color:var(--color-text-faint);margin-left:6px">${escHtml(ent.folder)}</span>
+                        </td>
+                        <td style="color:${stCol};font-weight:600">${stLbl}</td>
+                        <td style="text-align:right">
+                          ${formatSize(ent.allocated_bytes || 0)}${showSparseNote ? ` <span style="color:var(--color-text-faint)">(${formatSize(ent.logical_bytes)} sparse)</span>` : ''}
+                        </td>
+                        <td style="text-align:right">${Number(ent.file_count || 0)}</td>
+                        <td style="text-align:right">
+                          ${ent.deletable ? `
+                            <button type="button" class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:11px;color:var(--color-error)" onclick="cleanTorrentScratch('single', '${escAttr(ent.folder)}')" ${(!_adminMode || _torrentScratchBusy) ? 'disabled' : ''}>Delete</button>
+                          ` : `<span style="color:var(--color-text-faint);font-size:11px">Protected</span>`}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+          <div style="font-size:11px;color:var(--color-text-faint);line-height:1.45">
+            Sizes reflect actual disk blocks allocated (sparse hole-punched Streaming files use only their active buffer). Active torrents are protected; Temp-Disk files are auto-deleted after upload completes.
+          </div>
+        </div>
+      </div>
+        `;
+      })()}
 
       <!-- Protocol, Encryption & Discovery -->
       <div class="card">
@@ -9352,6 +9469,77 @@ async function reannounceTorrentJob(jobId) {
   }
 }
 
+async function fetchTorrentScratchBreakdown(rerender = true) {
+  if (!_token) return null;
+  try {
+    const data = await apiJSON('/api/torrents/scratch');
+    _torrentScratchBreakdown = data;
+    if (data && typeof data.fs_free_bytes === 'number') {
+      _torrentScratchDisk = {
+        path: data.path,
+        total_bytes: data.fs_total_bytes,
+        used_bytes: data.fs_used_bytes,
+        free_bytes: data.fs_free_bytes,
+      };
+    }
+    if (rerender && _view === 'settings' && _settingsTab === 'torrents') {
+      renderSettings();
+    }
+    return data;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function cleanTorrentScratch(mode = 'unused', folder = null) {
+  if (!_adminMode) {
+    toast('Unlock Administrator Functions in Settings to clean temporary torrent storage', 'error');
+    showAdminPinModal();
+    return;
+  }
+  if (_torrentScratchBusy) return;
+  _torrentScratchBusy = true;
+  if (_view === 'settings' && _settingsTab === 'torrents') renderSettings();
+  try {
+    const payload = folder ? { folder } : { mode };
+    const res = await apiJSON('/api/torrents/scratch/clean', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    if (res && res.scratch) {
+      _torrentScratchBreakdown = res.scratch;
+      _torrentScratchDisk = {
+        path: res.scratch.path,
+        total_bytes: res.scratch.fs_total_bytes,
+        used_bytes: res.scratch.fs_used_bytes,
+        free_bytes: res.scratch.fs_free_bytes,
+      };
+    }
+    const cnt = Number(res && res.removed_count || 0);
+    const bytes = Number(res && res.reclaimed_bytes || 0);
+    if (cnt > 0) {
+      toast(`Cleaned ${cnt} temp folder${cnt === 1 ? '' : 's'} · reclaimed ${formatSize(bytes)}`, 'success');
+    } else {
+      toast('No removable temporary files found', 'info');
+    }
+    await refreshTorrents(true);
+  } catch (e) {
+    toast('Temp cleanup failed: ' + e.message, 'error');
+  } finally {
+    _torrentScratchBusy = false;
+    if (_view === 'settings' && _settingsTab === 'torrents') renderSettings();
+  }
+}
+
+async function openTempStorageManager() {
+  _settingsTab = 'torrents';
+  showView('settings');
+  setTimeout(() => {
+    const el = document.getElementById('torrent-scratch-card');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, 350);
+}
+
 async function refreshTorrents(silent = false) {
   if (!_token) return;
   try {
@@ -10008,9 +10196,10 @@ function renderTorrentDiagnosticsDrawer(job) {
     </div>
   ` : '';
 
+  const connectedPeerCount = Number(p.connected_peers || h.peers_total || topPeers.length);
   const peersTableHtml = topPeers.length ? `
     <div>
-      <div style="font-size:11px;color:var(--color-text-muted);margin-bottom:4px">Top Active Peers (${topPeers.length} shown of ${Number(h.peers_total || topPeers.length)})</div>
+      <div style="font-size:11px;color:var(--color-text-muted);margin-bottom:4px">Top Active Peers (${topPeers.length} shown of ${connectedPeerCount} connected)</div>
       <div style="overflow-x:auto">
         <table class="torrent-diag-table">
           <thead>
@@ -10069,8 +10258,9 @@ function renderTorrentDiagnosticsDrawer(job) {
           <span>Transport: ${escHtml(ses.transport_mode || 'TCP-only')}</span>
           ${scratch.free_bytes > 0 ? `<span aria-hidden="true"> · </span><span>Scratch Free: ${formatSize(scratch.free_bytes)}</span>` : ''}
         </div>
-        <div style="display:flex;align-items:center;gap:6px">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
           ${h.active ? `<button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="reannounceTorrentJob('${escAttr(job.id)}')"><svg data-lucide="radio" width="12" height="12"></svg> Re-announce</button>` : ''}
+          <button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="openTempStorageManager()"><svg data-lucide="hard-drive" width="12" height="12"></svg> Temp Storage</button>
           <button class="btn btn-ghost btn-sm" style="padding:3px 8px;font-size:11px" onclick="setSettingsTab('torrents');showView('settings')"><svg data-lucide="settings" width="12" height="12"></svg> Engine Settings</button>
         </div>
       </div>

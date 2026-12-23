@@ -1075,6 +1075,34 @@ class _MultipartStreamReader:
         return b""
 
 
+class _SizedChunkIterable:
+    """
+    Iterable body wrapper with __len__ and NO .read() attribute.
+    Python's http.client hardcodes an 8 KiB read loop whenever `hasattr(body, "read")` is True,
+    causing 64x syscall/lock overhead on large uploads. Exposing only __len__ + __iter__ lets
+    `requests` send exact `Content-Length` (never chunked transfer encoding) while streaming
+    512 KiB chunks straight to the TLS socket with constant < 2 MiB memory usage.
+    """
+    def __init__(self, reader, total_length: int, chunk_size: int = 524288):
+        self._reader = reader
+        self._total_length = max(0, int(total_length))
+        self._chunk_size = max(65536, int(chunk_size))
+
+    def __len__(self):
+        return self._total_length
+
+    def __iter__(self):
+        remaining = self._total_length
+        while remaining > 0:
+            want = min(self._chunk_size, remaining)
+            chunk = self._reader.read(want)
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+
 def resolve_upload_target(parent_id, filename, relative_path=None, account_id=None):
     target_parent = parent_id or "root"
     actual_name = filename
@@ -1132,9 +1160,17 @@ def upload_file(
             headers["Content-Length"] = str(len(body))
         else:
             if total_size is not None and int(total_size) >= 0:
-                headers["Content-Length"] = str(int(total_size))
-                if int(total_size) == 0:
+                t_sz = int(total_size)
+                headers["Content-Length"] = str(t_sz)
+                if t_sz == 0:
                     body = b""
+                elif hasattr(data_or_stream, "read"):
+                    if hasattr(data_or_stream, "seek"):
+                        try:
+                            data_or_stream.seek(0)
+                        except Exception:
+                            pass
+                    body = _SizedChunkIterable(data_or_stream, t_sz, chunk_size=524288)
                 else:
                     body = data_or_stream
             else:
@@ -1168,8 +1204,15 @@ def upload_file(
     else:
         stream_obj = data_or_stream
 
-    # When total_size is known, stream multipart/form-data directly to https://uploads.filejump.com/api/upload
-    if total_size is not None and int(total_size) >= 0 and not hasattr(stream_obj, "seek"):
+    # When total_size is known, always stream multipart/form-data in 512 KiB chunks with exact
+    # Content-Length (works for Streaming readers, Temp-Disk readers, and regular file uploads
+    # without ever buffering multi-GB files in RAM).
+    if total_size is not None and int(total_size) >= 0 and hasattr(stream_obj, "read"):
+        if hasattr(stream_obj, "seek"):
+            try:
+                stream_obj.seek(0)
+            except Exception:
+                pass
         boundary = f"----SageDriveBoundary{secrets.token_hex(12)}"
         parts_buf = []
         for k, v in form_data.items():
@@ -1193,7 +1236,7 @@ def upload_file(
         r = requests.post(
             upload_url,
             headers=req_headers,
-            data=mp_reader,
+            data=_SizedChunkIterable(mp_reader, mp_reader.total_length, chunk_size=524288),
             timeout=(20, 14400),
         )
         r.raise_for_status()
